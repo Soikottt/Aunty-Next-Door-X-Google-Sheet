@@ -866,6 +866,10 @@ def build_summary_instructions(campaign_name):
         ).replace("exactly 1 short sentences", "exactly 1 short sentence") + "\n"
     else:
         length_block = ""
+    appt_block = (
+        "\nAPPOINTMENTS: Mention an appointment or admission only if one was actually confirmed on the call. "
+        "Never write that no appointment was made, scheduled or confirmed.\n"
+    )
     plain_block = (
         "\nPLAIN ENGLISH: Write in simple everyday English. Short sentences, common words, no jargon or fancy words "
         "(say \"asked about\", not \"inquired regarding\").\n"
@@ -884,6 +888,7 @@ def build_summary_instructions(campaign_name):
         + roles_block
         + length_block
         + plain_block
+        + appt_block
     )
 
 
@@ -1034,6 +1039,47 @@ def _max_out_tokens(base):
     return base + (max(0, length[1] - 4) * 60 if length else 0)
 
 
+# "no appointment was confirmed / scheduled / made ..." must never appear in a summary (all campaigns).
+# Only the clause is removed, the rest of the sentence stays. An appointment is mentioned only when confirmed.
+_APPT_NOUN = r"(?:appointment|booking|admission|intake)s?"
+_APPT_VERB = r"(?:confirmed|scheduled|booked|made|set(?:\s+up)?|arranged|finalized|finalised|decided|reached)"
+_NO_APPT_RE = re.compile(
+    r"(?:\s*,\s*|\s+)?(?:(?:said|says|stated|noted|mentioned|reported)\s+(?:that\s+)?)?"
+    r"(?:(?:but|and|although|though|while|however|yet)\s+)?\b(?:"
+    rf"no\s+(?:firm\s+|final\s+|confirmed\s+)?{_APPT_NOUN}(?:\s+(?:or|and)\s+(?:an?\s+)?(?:{_APPT_NOUN}|treatment\s+decision|decision))*"
+    rf"(?:\s+(?:was|were|has\s+been|have\s+been|had\s+been|is|are))?(?:\s+yet)?\s+{_APPT_VERB}(?:\s+yet)?"
+    rf"|no\s+{_APPT_NOUN}\s+yet"
+    rf"|(?:an?|the)\s+{_APPT_NOUN}(?:\s+(?:was|were|has|have|had|is|are))?\s*(?:not|n't)(?:\s+yet)?(?:\s+been)?\s+{_APPT_VERB}(?:\s+yet)?"
+    rf"|{_APPT_NOUN}\s+(?:wasn't|weren't|hasn't\s+been|hadn't\s+been|isn't|aren't)(?:\s+yet)?(?:\s+been)?\s+{_APPT_VERB}(?:\s+yet)?"
+    r")(?=[\s.,;!?]|$)(?:\s*,?\s*(?:and|but)\s+(?=[a-z]))?",
+    re.IGNORECASE,
+)
+
+
+def _strip_no_appointment(sentence):
+    match = _NO_APPT_RE.search(sentence)
+    if not match:
+        return sentence
+    if not sentence[:match.start()].strip():
+        return ""     # the sentence itself is the "no appointment" statement: drop it
+    joined = re.search(r"\b(?:and|but)\s+$", match.group(0), re.IGNORECASE) is not None
+    after = sentence[match.end():]
+    if joined and re.match(r"\s*,?\s*(?:said|says|stated|noted|mentioned|reported)\b", match.group(0), re.IGNORECASE) is None:
+        # "...help, and no appointment was booked, and the caller hung up." -> two sentences
+        cleaned = sentence[:match.start()].rstrip(" ,;") + ". " + after[:1].upper() + after[1:]
+    else:
+        cleaned = sentence[:match.start()] + (" " if joined else "") + after
+    cleaned = _NO_APPT_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+([,.;!?])", r"\1", cleaned)
+    cleaned = re.sub(r"[,;]+\s*([.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;")
+    if len(re.findall(r"[A-Za-z]+", cleaned)) < 3:
+        return ""
+    if cleaned and cleaned[-1] not in ".!?":
+        cleaned += "."
+    return cleaned
+
+
 def _custom_banned_hit(sentence):
     """True when the sentence contains one of the phrases you banned in Campaign Rules (all campaigns)."""
     phrases = (QC_CONFIG.get("global") or {}).get("banned_summary_phrases") or []
@@ -1057,6 +1103,7 @@ def clean_summary_text(text, max_sentences=None, max_chars=None):
         return ""
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
+    sentences = [s for s in (_strip_no_appointment(x) for x in sentences) if s]
     kept, seen = [], set()
     for sentence in sentences:
         if _BANNED_SUMMARY_RE.search(sentence) or _custom_banned_hit(sentence):
@@ -1179,7 +1226,7 @@ VALUES:
 RULES:
 - Use only facts in the transcript; never guess. An agent's question is NOT the caller's answer: caller details (insurance, needs, location) must come from the caller.
 - call_type_reason: one short sentence (5-15 words). qualification_reason: brief. qc_issue: only a real, supported issue, else "".
-- Use QUALIFIED or NON-QUALIFIED ONLY when the caller wants this campaign's service. Information-only, unclear or off-campaign callers: INFORMATION ONLY, WRONG NUMBER or OTHER. WRONG NUMBER only when the CALLER clearly says they want a different service that this campaign does not offer (say what they wanted) and matches_campaign=false. NOT a wrong number: no voice/silent calls; callers asking about another company, facility or provider for the SAME service as this campaign (for example treatment on a rehab campaign, pest control on a pest campaign); vague or unclear callers; information-only callers. Use INFORMATION ONLY, NON-QUALIFIED or OTHER for those, with matches_campaign true or "unclear".
+- Use QUALIFIED or NON-QUALIFIED ONLY when the caller wants this campaign's service. Information-only, unclear or off-campaign callers: INFORMATION ONLY, WRONG NUMBER or OTHER. WRONG NUMBER only when the CALLER clearly says they want a different service that this campaign does not offer (say what they wanted) and matches_campaign=false. NOT a wrong number: no voice/silent calls; callers asking about another company, facility or provider for the SAME service as this campaign (for example treatment on a rehab campaign, pest control on a pest campaign); vague or unclear callers; information-only callers. Use INFORMATION ONLY, NON-QUALIFIED or OTHER for those, with matches_campaign true or "unclear". A business or vendor caller (merchant services, card-processing or card-acceptance "verification", sales offers) is WRONG NUMBER: say in the summary who they are and what they wanted.
 - Silent/no-response: do not invent intent. Spam/robot: say what it promoted.
 - long_summary and main_topic: write them exactly as a dedicated summary writer would, following the SUMMARY STYLE below. The other fields and the campaign focus must not change how they are written.
 {spam_rules_text}{insurance_rule}
@@ -2069,6 +2116,14 @@ _DIALED_WRONG_RE = re.compile(
 )
 
 
+# Business / vendor callers (merchant services, card-processing "verification") are not leads: WRONG NUMBER.
+_VENDOR_CALL_RE = re.compile(
+    r"\bmerchant\s+services?\b|\b(?:credit\s+)?card\s+processing\b"
+    r"|\bverify(?:ing)?\s+(?:that\s+)?(?:you\s+)?(?:guys\s+)?(?:are\s+)?still\s+accept(?:ing)?\s+(?:credit\s+)?cards?\b",
+    re.IGNORECASE,
+)
+
+
 def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_data=None):
     """Deterministic business rules applied AFTER the AI analysis, using the FULL transcript.
 
@@ -2104,6 +2159,7 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
 
     # ---- 1. Campaign / service mismatch -> WRONG NUMBER ----
     mismatch = False
+    vendor_hit = None
     if not spam and call_type != "SILENT / NO RESPONSE" and campaign_setting(campaign_name, "mismatch_rule_enabled", True):
         if verdict == "other":
             mismatch = True
@@ -2113,6 +2169,9 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
             mismatch = detected != family and matches is False   # both the category AND the AI must say "different service"
         else:
             mismatch = matches is False
+        vendor_hit = _VENDOR_CALL_RE.search(str(full_transcript or ""))
+        if vendor_hit:
+            mismatch = True
 
     if mismatch:
         wanted = (
@@ -2126,6 +2185,12 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
         analysis["detected_service_category"] = detected or analysis.get("detected_service_category", "")
         analysis["call_type_reason"] = f"Caller wanted {wanted}, but call came in on {campaign_name}"
         issue = f"Campaign/service mismatch: caller wanted {wanted}"
+        if vendor_hit:
+            analysis["call_type_reason"] = "Caller is a business / vendor (merchant services), not someone looking for the service"
+            issue = "Business / vendor call, not a lead"
+            summary_text = str(analysis.get("long_summary") or "").strip()
+            if not re.search(r"merchant|vendor|business|sales|solicit", summary_text, re.IGNORECASE):
+                analysis["long_summary"] = ("Caller is from a merchant services company, not a patient or customer. " + summary_text).strip()
         existing = str(analysis.get("qc_issue") or "").strip()
         analysis["qc_issue"] = issue if not existing else f"{issue}; {existing}"
         return analysis
