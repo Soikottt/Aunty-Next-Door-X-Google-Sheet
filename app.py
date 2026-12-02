@@ -743,7 +743,7 @@ Focus only on clearly understood information, such as:
 For treatment, use the exact service that is clearly understood. If only "rehab" or "treatment" is clear, use that instead of guessing a specific treatment.
 For insurance, include it only when the caller clearly provides the insurance type or payment information.
 For appointments, only mention an appointment if the caller clearly requested one or the agent clearly scheduled one. Do not assume an appointment was made or not made.
-For the ending, briefly describe what actually happened, such as the agent providing a phone number, giving a referral, scheduling an appointment, the caller thanking the agent, or the call ended.
+For the ending, briefly describe what actually happened, such as the agent providing a phone number, giving a referral, or scheduling an appointment. Never end the summary with thanks, goodbyes or politeness.
 
 Use natural phrases such as:
 "The caller was looking for..."
@@ -1178,6 +1178,13 @@ def build_summary_instructions(campaign_name):
         "\nAPPOINTMENTS: Mention an appointment or admission only if one was actually confirmed on the call. "
         "Never write that no appointment was made, scheduled or confirmed.\n"
     )
+    human_block = (
+        "\nHUMAN STYLE: Write like a person typing a quick note, in basic English with everyday words. "
+        "Do not mention thank-yous, greetings, goodbyes or politeness, and never say how nicely or politely the call ended. "
+        "Avoid words like indicated, expressed, inquired, regarding, politely, ensuring, assistance. "
+        "Do not start a sentence with 'The call ended with'. If the end matters, say what actually happened "
+        "(for example the agent gave a number or transferred the call). Facts only.\n"
+    )
     plain_block = (
         "\nPLAIN ENGLISH: Write in simple everyday English. Short sentences, common words, no jargon or fancy words "
         "(say \"asked about\", not \"inquired regarding\").\n"
@@ -1201,6 +1208,7 @@ def build_summary_instructions(campaign_name):
         + roles_block
         + length_block
         + plain_block
+        + human_block
         + appt_block
     )
 
@@ -1221,6 +1229,31 @@ SUMMARY STYLE (applies to long_summary and main_topic):
 - Plain text only. No bullets, headings, markdown, asterisks, or bold, even if the QC questions below mention bold text.
 - main_topic = ONE sentence of 5-18 words stating the caller's real reason for calling. No filler.
 """
+
+
+_FILLER_CLAUSE_RE = re.compile(
+    r"(?:,\s*|\s+)(?:and\s+|then\s+|before\s+|after\s+which\s+)?(?:the\s+)?(?:caller|agent|both(?:\s+sides)?)\s+"
+    r"(?:then\s+)?(?:politely\s+|kindly\s+)?(?:thank(?:ed|ing|s)?|said\s+(?:goodbye|bye|thank)|ended\s+the\s+call\s+politely)\b[^.!?]*",
+    re.IGNORECASE,
+)
+_FILLER_SENTENCE_RE = re.compile(
+    r"\b(?:call|conversation)\s+(?:ended|concluded|finished|closed)\s+(?:with|after)\b[^.!?]*\b(?:thank\w*|goodbye|bye|polite\w*|pleasantries)\b"
+    r"|\bpolite(?:ly)?\b|\bthank(?:ed|ing|s)\b|\bsaid\s+(?:goodbye|bye)\b|\bpleasantries\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_filler(sentence):
+    """Remove thank-you / goodbye / politeness filler. Keeps the useful part of a mixed sentence."""
+    if re.search(r"\b(?:call|conversation)\s+(?:ended|concluded|finished|closed)\s+(?:with|after)\b[^.!?]*"
+                 r"\b(?:thank\w*|goodbye|bye|polite\w*|pleasantries)\b", sentence, re.IGNORECASE):
+        return ""
+    cleaned = _FILLER_CLAUSE_RE.sub("", sentence).strip(" ,;")
+    if len(re.findall(r"[A-Za-z]+", cleaned)) < 4:
+        return "" if _FILLER_SENTENCE_RE.search(sentence) else sentence
+    if cleaned and cleaned[-1] not in ".!?":
+        cleaned += "."
+    return "" if _FILLER_SENTENCE_RE.search(cleaned) else cleaned
 
 
 _BANNED_SUMMARY_RE = re.compile(
@@ -1421,6 +1454,7 @@ def clean_summary_text(text, max_sentences=None, max_chars=None):
         return ""
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
+    sentences = [s for s in (_strip_filler(x) for x in sentences) if s]
     sentences = [s for s in (_strip_no_appointment(x) for x in sentences) if s]
     kept, seen = [], set()
     for sentence in sentences:
