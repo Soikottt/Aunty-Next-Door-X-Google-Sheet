@@ -12,6 +12,9 @@ import urllib.request
 import html
 import random
 import smtplib
+import io
+import hmac
+import secrets as _pysecrets
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -79,6 +82,17 @@ if not os.path.exists(MODEL_DIR):
         st.error(f"Failed to auto-download/extract model: {str(e)}")
 
 
+def _name_keyword_hit(keyword, text):
+    """Campaign-name keyword must start at a word boundary ('pest' matches 'pest control', not 'asbestos')."""
+    keyword = str(keyword or "").strip().lower()
+    if not keyword:
+        return False
+    if keyword.endswith("*") or keyword.startswith("regex:"):
+        pattern = _keyword_to_regex(keyword)
+        return bool(pattern and re.search(pattern, text, re.IGNORECASE))
+    return re.search(r"\b" + re.escape(keyword), text) is not None
+
+
 def get_campaign_category(raw_campaign_text):
     """Map real Ringba campaign names to the closest QC campaign.
     The keywords for each campaign are edited in the app (Campaign Rules page)."""
@@ -105,9 +119,7 @@ def get_campaign_category(raw_campaign_text):
     ordered = sorted(campaigns.items(), key=lambda item: item[1].get("match_priority", 100))
     for name, camp in ordered:
         for keyword in camp.get("name_keywords") or []:
-            keyword = str(keyword).strip().lower()
-            # The keyword must start a word ("plumb" matches "plumbing", but "ant" no longer matches "important").
-            if keyword and re.search(r"(?<![a-z0-9])" + re.escape(keyword), text):
+            if _name_keyword_hit(keyword, text):
                 return name
 
     return raw
@@ -134,6 +146,31 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", 587))
 SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 
+MIN_PASSWORD_LENGTH = 8
+MAX_LOGIN_FAILS = 5
+LOGIN_LOCKOUT_MINUTES = 10
+RESET_MAX_ATTEMPTS = 5
+RESET_RESEND_SECONDS = 60
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 14, 8, 1
+
+
+def _secret_or_env(name, default=""):
+    """Read a value from Streamlit secrets first, then environment variables."""
+    value = ""
+    try:
+        value = st.secrets.get(name, "")
+    except Exception:
+        value = ""
+    value = value or os.environ.get(name, "") or default
+    return str(value).strip()
+
+
+def _password_problem(password):
+    if len(str(password or "").strip()) < MIN_PASSWORD_LENGTH:
+        return f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+    return ""
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -154,6 +191,13 @@ def init_db():
             expires_at DATETIME NOT NULL
         )
     """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS login_attempts (
+            email TEXT PRIMARY KEY,
+            fails INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT
+        )
+    """)
     conn.commit()
 
     c.execute("PRAGMA table_info(users)")
@@ -162,21 +206,106 @@ def init_db():
         c.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
         conn.commit()
 
+    c.execute("PRAGMA table_info(reset_tokens)")
+    token_columns = [col[1] for col in c.fetchall()]
+    if "attempts" not in token_columns:
+        c.execute("ALTER TABLE reset_tokens ADD COLUMN attempts INTEGER DEFAULT 0")
+        conn.commit()
+
+    # No built-in default admin password any more.
+    # Set the secret ADMIN_INITIAL_PASSWORD (and optionally ADMIN_EMAIL) to create the admin automatically.
+    # Without it, the login screen shows a one-time "create the administrator" form while no user exists.
     c.execute("SELECT COUNT(*) FROM users")
     if c.fetchone()[0] == 0:
-        admin_pwd = hash_password("admin123")
-        c.execute(
-            "INSERT INTO users (name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)",
-            ("System Admin", "admin@domain.com", admin_pwd)
-        )
-        conn.commit()
+        initial_pwd = _secret_or_env("ADMIN_INITIAL_PASSWORD")
+        if initial_pwd and not _password_problem(initial_pwd):
+            c.execute(
+                "INSERT INTO users (name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)",
+                ("System Admin", _secret_or_env("ADMIN_EMAIL", "admin@domain.com").lower(), hash_password(initial_pwd))
+            )
+            conn.commit()
+        else:
+            print("[auth] No users exist. Set ADMIN_INITIAL_PASSWORD in secrets, or create the admin on the login screen.")
 
     conn.close()
 
+
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+    """Salted scrypt. Stored as scrypt$<salt hex>$<hash hex>."""
+    salt = os.urandom(16)
+    digest = hashlib.scrypt(str(password).encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    """Checks scrypt hashes, and still accepts old unsalted SHA-256 hashes (they are upgraded at login)."""
+    stored = str(stored or "")
+    if stored.startswith("scrypt$"):
+        try:
+            _, salt_hex, hash_hex = stored.split("$")
+            digest = hashlib.scrypt(str(password).encode(), salt=bytes.fromhex(salt_hex),
+                                    n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32)
+            return hmac.compare_digest(digest.hex(), hash_hex)
+        except Exception:
+            return False
+    return hmac.compare_digest(hashlib.sha256(str(password).encode()).hexdigest(), stored)
+
+
+def users_exist() -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0
+    finally:
+        conn.close()
+
+
+def create_first_admin(name: str, email: str, password: str):
+    """Creates the administrator only while the users table is empty (atomic)."""
+    problem = _password_problem(password)
+    if problem:
+        return False, problem
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0:
+            conn.execute("ROLLBACK")
+            return False, "Setup is already complete. Please log in."
+        conn.execute(
+            "INSERT INTO users (name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)",
+            (name.strip(), email.lower().strip(), hash_password(password))
+        )
+        conn.execute("COMMIT")
+        return True, "Administrator created. Please log in."
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        return False, f"Could not create the administrator: {type(exc).__name__}"
+    finally:
+        conn.close()
+
+
+def login_lock_minutes_left(email: str) -> int:
+    """Minutes left while this email is locked after too many failed logins (0 = not locked)."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute("SELECT locked_until FROM login_attempts WHERE email = ?", (email.lower().strip(),)).fetchone()
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return 0
+    try:
+        until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0
+    left = (until - datetime.now()).total_seconds()
+    return int(left // 60) + 1 if left > 0 else 0
 
 def register_user(name: str, email: str, password: str, is_admin: int = 0):
+    problem = _password_problem(password)
+    if problem:
+        return False, problem
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     try:
@@ -193,20 +322,43 @@ def register_user(name: str, email: str, password: str, is_admin: int = 0):
         conn.close()
 
 def authenticate_user(email: str, password: str):
+    email_clean = email.lower().strip()
+    if login_lock_minutes_left(email_clean):
+        return None
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    pwd_hash = hash_password(password)
     c.execute(
-        "SELECT id, name, email, is_admin FROM users WHERE lower(email) = ? AND password_hash = ?",
-        (email.lower().strip(), pwd_hash)
+        "SELECT id, name, email, is_admin, password_hash FROM users WHERE lower(email) = ?",
+        (email_clean,)
     )
     user = c.fetchone()
-    conn.close()
-    if user:
+    if user and verify_password(password, user[4]):
+        if not str(user[4]).startswith("scrypt$"):      # upgrade an old SHA-256 hash after a correct login
+            c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), user[0]))
+        c.execute("DELETE FROM login_attempts WHERE email = ?", (email_clean,))
+        conn.commit()
+        conn.close()
         return {"id": user[0], "name": user[1], "email": user[2], "is_admin": bool(user[3])}
+
+    # Wrong email or password: count it, and lock the email for a while after too many failures.
+    row = c.execute("SELECT fails FROM login_attempts WHERE email = ?", (email_clean,)).fetchone()
+    fails = (row[0] if row else 0) + 1
+    locked_until = None
+    if fails >= MAX_LOGIN_FAILS:
+        locked_until = (datetime.now() + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        fails = 0
+    c.execute(
+        "INSERT INTO login_attempts (email, fails, locked_until) VALUES (?, ?, ?) "
+        "ON CONFLICT(email) DO UPDATE SET fails = excluded.fails, locked_until = excluded.locked_until",
+        (email_clean, fails, locked_until)
+    )
+    conn.commit()
+    conn.close()
     return None
 
 def update_user_profile(user_id: int, new_name: str, new_email: str, new_password: str = ""):
+    if new_password.strip() and _password_problem(new_password):
+        return False, _password_problem(new_password)
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     try:
@@ -252,9 +404,18 @@ def admin_delete_user(user_id: int):
     conn.commit()
     conn.close()
 
+RESET_GENERIC_MESSAGE = "If an account exists for that email, a verification code has been sent."
+
+
+def _reset_code_digest(email: str, code: str) -> str:
+    return hashlib.sha256(f"{email.lower().strip()}:{code.strip()}".encode()).hexdigest()
+
+
 def send_reset_code_email(email: str, code: str):
+    """Returns (sent, detail). The detail is for the server log only and is never shown to the user."""
     if not SMTP_EMAIL or not SMTP_PASSWORD:
-        return True, f"Demo Mode: Credentials not configured. Your code is: {code}"
+        print(f"[auth] SMTP is not configured. Password reset code for {email}: {code}")
+        return False, "SMTP not configured"
 
     try:
         msg = MIMEMultipart()
@@ -276,60 +437,104 @@ def send_reset_code_email(email: str, code: str):
         """
         msg.attach(MIMEText(body, 'plain'))
 
-        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=20)
         server.starttls()
         server.login(SMTP_EMAIL, SMTP_PASSWORD)
         server.send_message(msg)
         server.quit()
-        return True, f"Reset code sent to {email}. Please check your inbox."
+        return True, "sent"
     except Exception as e:
-        return False, f"Failed to send email: {str(e)}"
+        return False, f"{type(e).__name__}: {e}"
+
 
 def generate_reset_code(email: str):
+    """Always answers the same way, so nobody can find out which emails have an account.
+    The code itself is only ever sent by email (or printed in the server log when SMTP is not set up)."""
     email_clean = email.lower().strip()
+    generic = (True, RESET_GENERIC_MESSAGE)
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT id FROM users WHERE lower(email) = ?", (email_clean,))
     user = c.fetchone()
-    
     if not user:
         conn.close()
-        return False, "No account found with that email address."
+        return generic
 
-    code = f"{random.randint(100000, 999999)}"
-    expires_at = datetime.now() + timedelta(minutes=15)
+    # One request per minute per email (stops email flooding).
+    c.execute("SELECT expires_at FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
+    previous = c.fetchone()
+    if previous:
+        try:
+            raw = str(previous[0])
+            expires = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S.%f") if "." in raw else datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+            if (datetime.now() - (expires - timedelta(minutes=15))).total_seconds() < RESET_RESEND_SECONDS:
+                conn.close()
+                return generic
+        except ValueError:
+            pass
+
+    code = f"{_pysecrets.randbelow(900000) + 100000}"
+    expires_at = (datetime.now() + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S.%f")
 
     c.execute("DELETE FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
-    c.execute("INSERT INTO reset_tokens (email, code, expires_at) VALUES (?, ?, ?)", (email_clean, code, expires_at))
+    c.execute("INSERT INTO reset_tokens (email, code, expires_at, attempts) VALUES (?, ?, ?, 0)",
+              (email_clean, _reset_code_digest(email_clean, code), expires_at))
     conn.commit()
     conn.close()
 
-    return send_reset_code_email(email_clean, code)
+    sent, detail = send_reset_code_email(email_clean, code)
+    if not sent:
+        print(f"[auth] Reset email not delivered ({detail})")
+    return generic
+
 
 def reset_password_with_code(email: str, code: str, new_password: str):
     email_clean = email.lower().strip()
     code_clean = code.strip()
-    
+    invalid = (False, "Invalid verification code or email address.")
+
+    problem = _password_problem(new_password)
+    if problem:
+        return False, problem
+
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT expires_at FROM reset_tokens WHERE lower(email) = ? AND code = ?", (email_clean, code_clean))
+    c.execute("SELECT code, expires_at, COALESCE(attempts, 0) FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
     record = c.fetchone()
-
     if not record:
         conn.close()
-        return False, "Invalid verification code or email address."
+        return invalid
 
-    expires_at = datetime.strptime(record[0], "%Y-%m-%d %H:%M:%S.%f") if "." in record[0] else datetime.strptime(record[0], "%Y-%m-%d %H:%M:%S")
-    
+    stored_digest, expires_raw, attempts = record[0], str(record[1]), int(record[2])
+    if attempts >= RESET_MAX_ATTEMPTS:
+        c.execute("DELETE FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
+        conn.commit()
+        conn.close()
+        return False, "Too many incorrect attempts. Please request a new code."
+
+    try:
+        expires_at = datetime.strptime(expires_raw, "%Y-%m-%d %H:%M:%S.%f") if "." in expires_raw else datetime.strptime(expires_raw, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        c.execute("DELETE FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
+        conn.commit()
+        conn.close()
+        return invalid
+
     if datetime.now() > expires_at:
         c.execute("DELETE FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
         conn.commit()
         conn.close()
         return False, "Verification code has expired. Please request a new one."
 
-    pwd_hash = hash_password(new_password)
-    c.execute("UPDATE users SET password_hash = ? WHERE lower(email) = ?", (pwd_hash, email_clean))
+    if not hmac.compare_digest(stored_digest, _reset_code_digest(email_clean, code_clean)):
+        c.execute("UPDATE reset_tokens SET attempts = ? WHERE lower(email) = ?", (attempts + 1, email_clean))
+        conn.commit()
+        conn.close()
+        return invalid
+
+    c.execute("UPDATE users SET password_hash = ? WHERE lower(email) = ?", (hash_password(new_password), email_clean))
     c.execute("DELETE FROM reset_tokens WHERE lower(email) = ?", (email_clean,))
+    c.execute("DELETE FROM login_attempts WHERE email = ?", (email_clean,))
     conn.commit()
     conn.close()
 
@@ -347,7 +552,7 @@ def render_html(content):
 # ============================================================
 
 def render_copy_icon_button(text_to_copy, button_id):
-    escaped_text = json.dumps(text_to_copy)
+    escaped_text = json.dumps(text_to_copy).replace("</", "<\\/")
     button_html = f"""
     <div style="display: flex; justify-content: center; width: 100%; margin-top: 6px;">
         <button id="{button_id}" onclick="copyText_{button_id}()" title="Copy text" style="
@@ -381,7 +586,7 @@ def render_copy_icon_button(text_to_copy, button_id):
                 setTimeout(function() {{
                     btn.innerText = 'Copy text';
                     btn.style.background = '#ff4d4d';
-                    btn.style.boxShadow = '0 4px 12px rgba(255, 77, 77, 0.25)';
+                    btn.style.boxShadow = '0 4px 12px rgba(255, 77, 77, 0.25);';
                 }}, 2000);
             }}).catch(function(err) {{
                 console.error('Copy error: ', err);
@@ -410,6 +615,30 @@ st.set_page_config(
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
+
+
+def _sweep_old_uploads(max_age_hours=6):
+    """Remove leftover recordings older than a few hours."""
+    cutoff = time.time() - max_age_hours * 3600
+    for p in UPLOAD_DIR.glob("*"):
+        try:
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _delete_downloaded_audio():
+    path = st.session_state.get("file_path")
+    if path:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        st.session_state.file_path = None
+
+
+_sweep_old_uploads()
 
 
 # ============================================================
@@ -762,28 +991,23 @@ def format_time(seconds):
     secs = int(seconds % 60)
     return f"{mins:02d}:{secs:02d}"
 
-WHISPER_SAFE_BYTES = 18 * 1024 * 1024      # larger recordings are compressed first
-WHISPER_MAX_BYTES = 24 * 1024 * 1024       # Groq rejects uploads above about 25 MB
+MAX_WHISPER_BYTES = 24 * 1024 * 1024
+CALLER_CHANNEL, AGENT_CHANNEL = 0, 1      # left = caller, right = agent
 
 
-def _audio_for_whisper(audio_file_path):
-    """(file_name, bytes) ready for Whisper. Big recordings become mono 16 kHz mp3 (Whisper uses that anyway)."""
-    file_name = os.path.basename(audio_file_path)
-    with open(audio_file_path, "rb") as file:
-        audio_bytes = file.read()
-    if len(audio_bytes) <= WHISPER_SAFE_BYTES:
-        return file_name, audio_bytes
+def _prepare_audio_for_whisper(path):
+    """Mono 16 kHz MP3 at 48 kbps is about 21 MB per hour (Groq rejects files over about 25 MB)."""
     try:
-        import io
-        sound = AudioSegment.from_file(audio_file_path).set_channels(1).set_frame_rate(16000)
-        buffer = io.BytesIO()
-        sound.export(buffer, format="mp3", bitrate="48k")
-        small = buffer.getvalue()
+        sound = AudioSegment.from_file(path).set_channels(1).set_frame_rate(16000)
+        buf = io.BytesIO()
+        sound.export(buf, format="mp3", bitrate="48k")
+        data = buf.getvalue()
+        if data:
+            return data, Path(path).stem + ".mp3"
     except Exception as exc:
-        raise RuntimeError(f"Recording is over the upload size limit and could not be compressed: {exc}")
-    if len(small) > WHISPER_MAX_BYTES:
-        raise RuntimeError("Recording is over the upload size limit even after compression.")
-    return os.path.splitext(file_name)[0] + ".mp3", small
+        print(f"Audio conversion skipped: {type(exc).__name__}")
+    with open(path, "rb") as f:
+        return f.read(), os.path.basename(path)
 
 
 def transcribe_groq_whisper(audio_file_path):
@@ -791,7 +1015,10 @@ def transcribe_groq_whisper(audio_file_path):
     if not stt_keys and _active_provider("stt") == "Groq":
         raise RuntimeError("Groq API key not found. Configure Aunty_NEXT_DOOR_API_PRIMARY.")
 
-    file_name, audio_bytes = _audio_for_whisper(audio_file_path)
+    ensure_audio_budget(float(st.session_state.get("duration_sec") or 0))
+    audio_bytes, file_name = _prepare_audio_for_whisper(audio_file_path)
+    if len(audio_bytes) > MAX_WHISPER_BYTES:
+        raise RuntimeError("Recording is over the 25 MB Whisper limit even after compression.")
 
     def _transcribe(client, label):
         return client.audio.transcriptions.create(
@@ -833,6 +1060,64 @@ def transcribe_groq_whisper(audio_file_path):
             raw_text_segments.append(full_text)
 
     return timeline_data, raw_text_segments
+
+
+def _channel_has_speech(seg, min_speech_ms=800):
+    from pydub.silence import detect_nonsilent
+    if seg.dBFS < -55:
+        return False
+    spans = detect_nonsilent(seg, min_silence_len=300, silence_thresh=-40)
+    return sum(b - a for a, b in spans) >= min_speech_ms
+
+
+def _whisper_channel(seg, name):
+    buf = io.BytesIO()
+    seg.set_frame_rate(16000).export(buf, format="mp3", bitrate="48k")
+    audio_bytes = buf.getvalue()
+    if len(audio_bytes) > MAX_WHISPER_BYTES:
+        raise RuntimeError("Channel is over the 25 MB Whisper limit even after compression.")
+    duration = len(seg) / 1000.0
+    ensure_audio_budget(duration)
+    keys = list(GROQ_API_KEYS)
+
+    def _call(client, label):
+        return client.audio.transcriptions.create(
+            file=(name, audio_bytes), model=_stt_model(),
+            response_format="verbose_json", language="en")
+
+    tr = _with_key_fallback(_call, "WHISPER", kind="stt", keys=keys, timeout=GROQ_WHISPER_TIMEOUT_SEC)
+    record_stt_usage(duration)
+
+    out = []
+    for s in (getattr(tr, "segments", None) or []):
+        g = (lambda k, d=None: s.get(k, d)) if isinstance(s, dict) else (lambda k, d=None: getattr(s, k, d))
+        text = (g("text", "") or "").strip()
+        if text and (g("no_speech_prob", 0) or 0) <= 0.6:    # drops Whisper's silence hallucinations
+            out.append((float(g("start", 0.0)), float(g("end", 0.0)), text))
+    return out
+
+
+def transcribe_dual_channel(audio_path):
+    """Left = Caller, right = Agent. Returns None for mono / fake-stereo files (the caller then uses the mono path)."""
+    sound = AudioSegment.from_file(audio_path)
+    if sound.channels != 2:
+        return None
+    left, right = sound.split_to_mono()
+    if left.overlay(right.invert_phase()).rms < 0.02 * max(left.rms, 1):
+        return None
+    chans = {"Caller": left, "Agent": right}
+    items = []
+    for speaker, seg in chans.items():
+        if _channel_has_speech(seg):
+            for start, end, text in _whisper_channel(seg, f"{speaker.lower()}.mp3"):
+                items.append((start, end, speaker, text))
+    items.sort(key=lambda x: x[0])
+
+    timeline = [{"time": f"{format_time(a)} – {format_time(b)}", "speaker": sp, "line": t, "start": a}
+                for a, b, sp, t in items]
+    plain = [t for _, _, _, t in items]
+    labeled = "\n".join(f"{sp}: {t}" for _, _, sp, t in items)
+    return timeline, plain, labeled
 
 
 GROQ_SUMMARY_MODEL = "openai/gpt-oss-20b"
@@ -902,6 +1187,11 @@ def build_summary_instructions(campaign_name):
         "(the caller states the need; the agent greets, asks questions and offers help). "
         "Never mix up what the caller said with what the agent said.\n"
     ) if (QC_CONFIG.get("global") or {}).get("speaker_roles", True) else ""
+    if _CALL_CTX.get("labeled"):
+        roles_block = (
+            "\nSPEAKER LABELS: every transcript line starts with Caller: or Agent:. These labels are exact "
+            "(separate audio channels). Never guess roles. Caller details come only from Caller lines.\n"
+        )
     return (
         _style_for_length((str(campaign_setting(family, "summary_style", "") or "").strip() or SUMMARY_STYLE_RULES), length).rstrip()
         + "\n\nCAMPAIGN QC NOTE RULES (decide what belongs in the summary; never mention them):\n"
@@ -1144,7 +1434,7 @@ def clean_summary_text(text, max_sentences=None, max_chars=None):
         if len(kept) >= max_sentences:
             break
 
-    result = " ".join(kept)     # if every sentence was filtered, return nothing (the caller shows its own fallback text)
+    result = " ".join(kept)     # never bring back sentences that were filtered out
     if len(result) > max_chars:
         result = result[:max_chars].rsplit(" ", 1)[0].rstrip(",;:") + "."
     return result
@@ -1310,6 +1600,7 @@ DEFAULT_API_SETTINGS = {
     "llm_provider": "Groq",         # AI used for summaries + call analysis (name only; Groq or a name from secrets)
     "stt_provider": "Groq",         # AI used for transcription
     "fallback_to_groq": False,      # use Groq when the chosen AI is at its limit on every key
+    "daily_audio_seconds": 25000,   # Whisper audio seconds per day (0 = no check). Check your Groq console for the real limit.
 }
 
 USAGE_PATH = Path("api_usage.json")
@@ -1442,6 +1733,18 @@ def get_token_budget_status():
     }
 
 
+def ensure_audio_budget(next_seconds=0):
+    """Stop BEFORE sending audio that would push the day over the Whisper audio limit."""
+    limit = int(get_api_settings().get("daily_audio_seconds") or 0)
+    if limit <= 0:
+        return
+    used = float(load_usage().get("audio_seconds", 0.0))
+    if used + float(next_seconds or 0) > limit:
+        raise TokenBudgetReached(
+            f"Daily audio budget reached ({used / 60:.0f} of {limit / 60:.0f} minutes). It resets at 00:00 UTC.",
+            retry_after=_seconds_to_utc_midnight())
+
+
 def ensure_token_budget(estimated_next=0):
     """Stop BEFORE spending tokens that would push the day over the budget."""
     status = get_token_budget_status()
@@ -1471,32 +1774,32 @@ def _parse_retry_seconds(text):
     return None
 
 
+def _error_status(exc):
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status
+
+
 def _classify_groq_error(exc):
     """-> (kind, wait_seconds). kind: daily_limit | minute_limit | too_large | transient | bad_output | other"""
     name = type(exc).__name__
     text = str(exc).lower()
+    status = _error_status(exc)
     if isinstance(exc, ValueError):          # includes json.JSONDecodeError (model output not valid JSON)
         return "bad_output", None
     wait = _parse_retry_seconds(text)
-    status = getattr(exc, "status_code", None)
-
-    def has_code(*codes):
-        # A status code only counts as a whole number ("2413 tokens" is not a 413 error).
-        if status in codes:
-            return True
-        return any(re.search(r"(?<!\d)" + str(code) + r"(?!\d)", text) for code in codes)
-
-    if has_code(413) or "request too large" in text or "payload too large" in text:
+    if status == 413 or "request too large" in text:
         return "too_large", None
     is_limit = (
-        name == "RateLimitError" or has_code(429) or "rate limit" in text or "rate_limit" in text
+        status == 429 or name == "RateLimitError" or "rate limit" in text or "rate_limit" in text
         or "tokens per" in text or "requests per" in text or "seconds per" in text
     )
     if is_limit:
         daily = any(k in text for k in ("per day", "(tpd)", "(rpd)", "(asd)", "daily"))
         return ("daily_limit" if daily else "minute_limit"), wait
-    if (name in {"APITimeoutError", "APIConnectionError", "InternalServerError"}
-            or has_code(500, 502, 503, 504)
+    if (status in (500, 502, 503, 504)
+            or name in {"APITimeoutError", "APIConnectionError", "InternalServerError"}
             or any(k in text for k in ("timed out", "timeout", "connection", "overloaded"))):
         return "transient", None
     return "other", None
@@ -2168,6 +2471,14 @@ _VENDOR_CALL_RE = re.compile(
 )
 
 
+_REQUEST_RE = re.compile(
+    r"\b(?:i need|i want|i[\u2019']d like|i would like|i[\u2019']m looking|i am looking|looking for|how much|"
+    r"get a quote|do you (?:do|offer|provide))\b", re.IGNORECASE)
+_EXISTING_JOB_RE = re.compile(
+    r"\b(?:my (?:appointment|order|service|technician|account|invoice|bill)|already (?:scheduled|booked|paid)|"
+    r"reschedul\w*|cancel\w*|came out|status of|existing (?:job|order|customer|appointment))\b", re.IGNORECASE)
+
+
 def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_data=None):
     """Deterministic business rules applied AFTER the AI analysis, using the FULL transcript.
 
@@ -2257,11 +2568,14 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
         analysis["call_type_reason"] = "Caller did not clearly ask for a different service"
 
     # Clear service request that matches this campaign must not stay "OTHER".
+    _tx = str(full_transcript or "")
+    clear_request = status == "QUALIFIED" or (
+        matches is True and bool(_REQUEST_RE.search(_tx)) and not _EXISTING_JOB_RE.search(_tx))
     if (
         call_type == "OTHER" and not spam and status != "NON-QUALIFIED"
-        and verdict == "campaign" and matches is not False
+        and (verdict == "campaign" or matches is True)
         and str(analysis.get("service_requested") or "").strip()
-        and str(analysis.get("caller_intent") or analysis.get("why_called") or "").strip()
+        and clear_request
     ):
         call_type = "QUALIFIED"
         analysis["call_type_reason"] = f"Caller asked for {campaign_name} service on the matching campaign"
@@ -2401,7 +2715,7 @@ def _trim_for_token_limit(transcript, campaign_name, timeline_data=None):
 
 def build_spam_analysis(full_transcript, campaign_name, confidence, reason, label):
     """Confirmed spam (Yelp, Yellow Pages, robot scripts...) is finished locally: zero AI tokens."""
-    reason_clean = re.sub(r"\s*.*?", "", str(reason or "")).strip().rstrip(".")
+    reason_clean = re.sub(r"\s*\(.*?\)", "", str(reason or "")).strip().rstrip(".")
     opening = " ".join(str(full_transcript or "").split()[:22])
     summary_parts = ["Spam / solicitation call."]
     if reason_clean:
@@ -2480,7 +2794,8 @@ def plan_call_analysis(full_transcript, campaign_name):
     return "ai", {}
 
 
-def generate_call_analysis_groq(full_transcript, campaign_name, timeline_data=None):
+def generate_call_analysis_groq(full_transcript, campaign_name, timeline_data=None, labeled_transcript=""):
+    _CALL_CTX["labeled"] = bool(labeled_transcript)
     mode, info = plan_call_analysis(full_transcript, campaign_name)
 
     # Zero-token paths.
@@ -2496,7 +2811,7 @@ def generate_call_analysis_groq(full_transcript, campaign_name, timeline_data=No
     if not GROQ_API_KEYS and _active_provider("llm") == "Groq":
         raise RuntimeError("No Groq API keys are configured.")
 
-    ai_transcript = _trim_for_token_limit(full_transcript, campaign_name, timeline_data)
+    ai_transcript = _trim_for_token_limit(labeled_transcript or full_transcript, campaign_name, timeline_data)
     prompt = _analysis_prompt(ai_transcript, campaign_name, timeline_data)
     estimated_tokens = int(len(prompt) / CHARS_PER_TOKEN) + 450
 
@@ -2536,6 +2851,7 @@ def _call_fast_summary(client, prompt, label="GROQ FAST SUMMARY"):
 
 def generate_fast_summary_groq(full_transcript, campaign_name):
     """Fast manual summary: only Main Topic + Long Summary. Full QC stays separate."""
+    _CALL_CTX["labeled"] = False
     if is_no_voice_transcript(full_transcript):
         return NO_VOICE_TOPIC, NO_VOICE_SUMMARY
 
@@ -2757,7 +3073,8 @@ def detect_transcript_insurance(full_transcript, timeline_data=None):
     Whisper has no speaker labels, so this ignores sentences that end with "?" (agent questions)
     and ignores negated mentions ("I don't have Medicaid"). Government wins if both appear."""
     if timeline_data:
-        units = [str(x.get("line", "")) for x in timeline_data]
+        labeled = any(x.get("speaker") in ("Caller", "Agent") for x in timeline_data)
+        units = [str(x.get("line", "")) for x in timeline_data if not labeled or x.get("speaker") == "Caller"]
     else:
         units = [str(full_transcript or "")]
 
@@ -2884,6 +3201,9 @@ def extract_transcript_signals(full_transcript, timeline_data, campaign_family):
         and enough_segments
         and ((caller_hit and agent_hit) or (question_count >= 2 and word_count >= 40))
     )
+    spoke = {x.get("speaker") for x in (timeline_data or []) if len(str(x.get("line", "")).split()) >= 2}
+    if spoke & {"Caller", "Agent"}:
+        two_way = {"Caller", "Agent"} <= spoke      # real channel labels beat the guess
 
     scores = score_transcript_families(text)
     family_hits = scores.get(campaign_family, 0) if campaign_family else 0
@@ -3395,7 +3715,7 @@ _GENERIC_FOCUS = (
 _BUILTIN_CAMPAIGN_DETAILS = {
     "Rehab & Addiction Treatment": {
         "match_priority": 10,
-        "name_keywords": ["rehab", "detox", "addiction", "alcohol", "drug", "mental health", "substance"],
+        "name_keywords": ["rehab", "detox", "addiction", "mental health", "substance"],
         "focus": (
             "Focus on treatment/service requested, caller reason, insurance, location, "
             "qualification, and outcome. Medicaid/Medicare/state/government/public insurance "
@@ -3530,19 +3850,13 @@ def _migrate_saved_config(saved):
     if not isinstance(saved, dict) or not isinstance(saved.get("campaigns"), dict):
         return saved
     saved = copy.deepcopy(saved)
-    # One-time: the word "treatment" alone sent campaigns like "Pest Treatment" to Rehab. Replace it with
-    # more specific words. After the next Save in Campaign Rules this does not run again.
+    # One-time: "treatment" is too broad as a Rehab name keyword ("Pest Treatment" is not Rehab).
     meta = saved.setdefault("meta", {})
-    done = list(meta.get("migrations") or [])
-    if "rehab_treatment_keyword" not in done:
-        rehab = saved["campaigns"].get("Rehab & Addiction Treatment")
-        if isinstance(rehab, dict):
-            have = [str(x) for x in rehab.get("name_keywords") or []]
-            kept_words = [x for x in have if x.strip().lower() != "treatment"]
-            lower = {x.lower() for x in kept_words}
-            rehab["name_keywords"] = kept_words + [x for x in ("alcohol", "drug") if x not in lower]
-        done.append("rehab_treatment_keyword")
-        meta["migrations"] = done
+    if not meta.get("rehab_treatment_kw_removed"):
+        for camp_name, camp in saved["campaigns"].items():
+            if "rehab" in str(camp_name).lower() and isinstance(camp, dict):
+                camp["name_keywords"] = [k for k in (camp.get("name_keywords") or []) if str(k).strip().lower() != "treatment"]
+        meta["rehab_treatment_kw_removed"] = True
     for old, new in _CAMPAIGN_RENAMES.items():
         if old not in saved["campaigns"] or new in saved["campaigns"]:
             continue
@@ -4244,6 +4558,7 @@ def _cr_spam_tab(cfg, ver):
         with a3:
             api_attempts = st.number_input("Max attempts for a failing row", min_value=1, max_value=10, value=int(api["max_retry_attempts"]), step=1, key=f"cr_{ver}_api_attempts")
             api_interval = st.number_input("Seconds between Google Sheet writes", min_value=0.0, max_value=10.0, value=float(api["sheet_write_interval"]), step=0.1, key=f"cr_{ver}_api_interval")
+            api_audio_limit = st.number_input("Daily Whisper audio limit in seconds (0 = no check)", min_value=0, max_value=500000, value=int(api["daily_audio_seconds"]), step=1000, key=f"cr_{ver}_api_audio")
         api_skip_spam = st.checkbox("Finish confirmed spam calls locally (no AI tokens)", value=bool(api["skip_ai_for_spam"]), key=f"cr_{ver}_api_spam")
 
         st.markdown("#### Which AI to use")
@@ -4317,6 +4632,7 @@ def _cr_spam_tab(cfg, ver):
             "skip_ai_for_spam": bool(api_skip_spam), "max_retry_attempts": int(api_attempts),
             "sheet_write_interval": float(api_interval),
             "llm_provider": api_llm, "stt_provider": "Groq", "fallback_to_groq": bool(api_fallback),
+            "daily_audio_seconds": int(api_audio_limit),
         }
         g["government_terms"] = _lines(gov)
         g["private_terms"] = _lines(priv)
@@ -4614,17 +4930,6 @@ def make_sync_progress_callback(container):
     return callback
 
 
-def _cleanup_old_uploads(max_age_hours=2):
-    """Remove old downloaded recordings so the server disk does not fill up."""
-    try:
-        limit = time.time() - max_age_hours * 3600
-        for item in UPLOAD_DIR.iterdir():
-            if item.is_file() and item.suffix.lower() in {".mp3", ".wav"} and item.stat().st_mtime < limit:
-                item.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
 def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
     """Process Ringba recordings from the shared Google Sheet.
 
@@ -4682,8 +4987,6 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
             except Exception:
                 pass
 
-        _cleanup_old_uploads()
-
         total_pending = sum(
             1 for row in rows[1:]
             if _row_work_state(
@@ -4720,7 +5023,6 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
             campaign_to_use = "General Customer Inquiry"
             marker_written = False
             row_finished = False
-            row_audio_path = None
 
             try:
                 campaign_to_use = get_campaign_category(raw_campaign) if raw_campaign else default_campaign_name
@@ -4732,10 +5034,10 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                      label="Downloading the recording",
                      columns={"G": "working", "H": "working", "K": "waiting", "L": "waiting"})
                 load_audio_url(recording_url)
-                row_audio_path = st.session_state.get("file_path")
 
                 # Very short audio is not sent to Whisper: it becomes "No Voice" (score 30).
                 timeline_data, raw_text_segments = [], []
+                labeled_transcript = ""
                 if (st.session_state.get("duration_sec") or 0) >= MIN_AUDIO_SECONDS_FOR_TRANSCRIPTION:
                     emit(event="row", row=index, position=position, total=total_pending, campaign=campaign_to_use,
                          label="Transcribing the audio",
@@ -4743,7 +5045,11 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                     _write_row_cells(worksheet, index, "🔄 Transcribing audio…", marker, "⏳ Waiting", "⏳")
                     marker_written = True
                     try:
-                        timeline_data, raw_text_segments = transcribe_groq_whisper(st.session_state.file_path)
+                        dual = transcribe_dual_channel(st.session_state.file_path)
+                        if dual:
+                            timeline_data, raw_text_segments, labeled_transcript = dual
+                        else:
+                            timeline_data, raw_text_segments = transcribe_groq_whisper(st.session_state.file_path)
                     except GroqLimitReached:
                         raise
                     except Exception as whisper_exc:
@@ -4770,14 +5076,12 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                     full_transcript_str,
                     campaign_to_use,
                     timeline_data=timeline_data,
+                    labeled_transcript=labeled_transcript,
                 )
                 analysis["campaign_category"] = campaign_to_use
 
                 main_topic = analysis["main_topic"]
-                detailed_summary = (
-                    analysis["long_summary"] if analysis.get("no_voice")
-                    else add_hangup_to_summary(analysis["long_summary"], hangup_by)
-                )
+                detailed_summary = analysis["long_summary"] if analysis.get("no_voice") else add_hangup_to_summary(analysis["long_summary"], hangup_by)
                 score = calculate_call_quality_score(analysis)
                 analysis["quality_score"] = score
                 qc_report = build_qc_report(analysis)
@@ -4825,12 +5129,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                      campaign=campaign_to_use, message=str(e),
                      columns={"G": "error", "H": "error", "K": "error", "L": "error"})
             finally:
-                # The recording is no longer needed once the row is done (or failed).
-                if row_audio_path:
-                    try:
-                        os.remove(row_audio_path)
-                    except OSError:
-                        pass
+                _delete_downloaded_audio()
                 # If the run was stopped half-way (limit reached, or the page reran), remove the
                 # progress icons so the row is picked up again on the next sync.
                 if not row_finished and marker_written:
@@ -4955,6 +5254,28 @@ if not st.session_state.logged_in_user:
     st.markdown("## Welcome to **Aunty Next DOOR**")
     st.markdown("Please log in, create a public account, or reset your password.")
 
+    if not users_exist():
+        st.subheader("First-time setup: create the administrator account")
+        st.caption("No users exist yet. The account you create here becomes the administrator.")
+        setup_name = st.text_input("Full Name", key="setup_name")
+        setup_email = st.text_input("Email Address", key="setup_email")
+        setup_pass = st.text_input(f"Password (at least {MIN_PASSWORD_LENGTH} characters)", type="password", key="setup_pass")
+        setup_pass2 = st.text_input("Repeat Password", type="password", key="setup_pass2")
+        if st.button("Create administrator", type="primary", use_container_width=True):
+            if not (setup_name.strip() and setup_email.strip() and setup_pass):
+                st.warning("Please fill out all fields.")
+            elif setup_pass != setup_pass2:
+                st.error("The two passwords do not match.")
+            else:
+                ok, msg = create_first_admin(setup_name, setup_email, setup_pass)
+                if ok:
+                    st.success(msg)
+                    time.sleep(0.8)
+                    st.rerun()
+                else:
+                    st.error(msg)
+        st.stop()
+
     auth_tab1, auth_tab2, auth_tab3 = st.tabs(["🔐 Login", "📝 Sign Up", "🔑 Forgot Password"])
 
     with auth_tab1:
@@ -4962,22 +5283,29 @@ if not st.session_state.logged_in_user:
         login_email = st.text_input("Email Address", key="login_email")
         login_password = st.text_input("Password", type="password", key="login_pass")
         if st.button("Log In", type="primary", use_container_width=True):
-            user = authenticate_user(login_email, login_password)
-            if user:
-                st.session_state.logged_in_user = user
-                st.session_state.current_view = "transcriber"
-                st.success(f"Welcome back, {user['name']}!")
-                time.sleep(0.5)
-                st.rerun()
+            lock_left = login_lock_minutes_left(login_email)
+            if lock_left:
+                st.error(f"Too many failed attempts. Try again in about {lock_left} minute(s).")
             else:
-                st.error("Invalid email or password.")
+                user = authenticate_user(login_email, login_password)
+                if user:
+                    st.session_state.logged_in_user = user
+                    st.session_state.current_view = "transcriber"
+                    st.success(f"Welcome back, {user['name']}!")
+                    time.sleep(0.5)
+                    st.rerun()
+                else:
+                    st.error("Invalid email or password.")
 
     with auth_tab2:
         st.subheader("Create a public account")
         signup_name = st.text_input("Full Name", key="signup_name")
         signup_email = st.text_input("Email Address", key="signup_email")
         signup_password = st.text_input("Create Password", type="password", key="signup_pass")
-        if st.button("Create Account", type="primary", use_container_width=True):
+        public_signup_on = _secret_or_env("ALLOW_PUBLIC_SIGNUP", "true").lower() not in {"false", "0", "no", "off"}
+        if not public_signup_on:
+            st.info("Public sign-up is turned off. Ask an administrator to create your account.")
+        if st.button("Create Account", type="primary", use_container_width=True, disabled=not public_signup_on):
             if signup_name and signup_email and signup_password:
                 ok, msg = register_user(signup_name, signup_email, signup_password)
                 if ok:
@@ -5085,7 +5413,7 @@ with st.sidebar:
     if st.button("🔄 Sync & Process Sheet", use_container_width=True):
         with st.spinner("Scanning sheet and processing recordings..."):
             success, message = sync_google_sheet_batch(
-                "",      # rows with an empty campaign cell use no campaign rules (same as the scheduler)
+                "",      # blank campaign cells behave like the scheduler (no sidebar campaign rules applied)
                 progress_callback=make_sync_progress_callback(sync_progress_container),
             )
             if success:
@@ -5172,11 +5500,11 @@ if st.session_state.current_view == "admin":
                 with c2:
                     new_user_pwd = st.text_input("Reset Password", key=f"pwd_{u['id']}", type="password", placeholder="New password")
                     if st.button("Update Password", key=f"btn_pwd_{u['id']}"):
-                        if new_user_pwd.strip():
+                        if not _password_problem(new_user_pwd):
                             admin_reset_password(u["id"], new_user_pwd.strip())
                             st.success("Password updated!")
                         else:
-                            st.warning("Enter a valid password.")
+                            st.warning(f"Enter a password of at least {MIN_PASSWORD_LENGTH} characters.")
 
                 with c3:
                     if u["id"] != current_user["id"]:
