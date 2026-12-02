@@ -106,7 +106,8 @@ def get_campaign_category(raw_campaign_text):
     for name, camp in ordered:
         for keyword in camp.get("name_keywords") or []:
             keyword = str(keyword).strip().lower()
-            if keyword and keyword in text:
+            # The keyword must start a word ("plumb" matches "plumbing", but "ant" no longer matches "important").
+            if keyword and re.search(r"(?<![a-z0-9])" + re.escape(keyword), text):
                 return name
 
     return raw
@@ -380,7 +381,7 @@ def render_copy_icon_button(text_to_copy, button_id):
                 setTimeout(function() {{
                     btn.innerText = 'Copy text';
                     btn.style.background = '#ff4d4d';
-                    btn.style.boxShadow = '0 4px 12px rgba(255, 77, 77, 0.25);';
+                    btn.style.boxShadow = '0 4px 12px rgba(255, 77, 77, 0.25)';
                 }}, 2000);
             }}).catch(function(err) {{
                 console.error('Copy error: ', err);
@@ -761,14 +762,36 @@ def format_time(seconds):
     secs = int(seconds % 60)
     return f"{mins:02d}:{secs:02d}"
 
+WHISPER_SAFE_BYTES = 18 * 1024 * 1024      # larger recordings are compressed first
+WHISPER_MAX_BYTES = 24 * 1024 * 1024       # Groq rejects uploads above about 25 MB
+
+
+def _audio_for_whisper(audio_file_path):
+    """(file_name, bytes) ready for Whisper. Big recordings become mono 16 kHz mp3 (Whisper uses that anyway)."""
+    file_name = os.path.basename(audio_file_path)
+    with open(audio_file_path, "rb") as file:
+        audio_bytes = file.read()
+    if len(audio_bytes) <= WHISPER_SAFE_BYTES:
+        return file_name, audio_bytes
+    try:
+        import io
+        sound = AudioSegment.from_file(audio_file_path).set_channels(1).set_frame_rate(16000)
+        buffer = io.BytesIO()
+        sound.export(buffer, format="mp3", bitrate="48k")
+        small = buffer.getvalue()
+    except Exception as exc:
+        raise RuntimeError(f"Recording is over the upload size limit and could not be compressed: {exc}")
+    if len(small) > WHISPER_MAX_BYTES:
+        raise RuntimeError("Recording is over the upload size limit even after compression.")
+    return os.path.splitext(file_name)[0] + ".mp3", small
+
+
 def transcribe_groq_whisper(audio_file_path):
     stt_keys = list(GROQ_API_KEYS) or ([GROQ_API_KEY] if GROQ_API_KEY else [])
     if not stt_keys and _active_provider("stt") == "Groq":
         raise RuntimeError("Groq API key not found. Configure Aunty_NEXT_DOOR_API_PRIMARY.")
 
-    with open(audio_file_path, "rb") as file:
-        audio_bytes = file.read()
-    file_name = os.path.basename(audio_file_path)
+    file_name, audio_bytes = _audio_for_whisper(audio_file_path)
 
     def _transcribe(client, label):
         return client.audio.transcriptions.create(
@@ -1121,7 +1144,7 @@ def clean_summary_text(text, max_sentences=None, max_chars=None):
         if len(kept) >= max_sentences:
             break
 
-    result = " ".join(kept) if kept else " ".join(sentences[:2])
+    result = " ".join(kept)     # if every sentence was filtered, return nothing (the caller shows its own fallback text)
     if len(result) > max_chars:
         result = result[:max_chars].rsplit(" ", 1)[0].rstrip(",;:") + "."
     return result
@@ -1455,17 +1478,26 @@ def _classify_groq_error(exc):
     if isinstance(exc, ValueError):          # includes json.JSONDecodeError (model output not valid JSON)
         return "bad_output", None
     wait = _parse_retry_seconds(text)
-    if "413" in text or "request too large" in text or "too large" in text:
+    status = getattr(exc, "status_code", None)
+
+    def has_code(*codes):
+        # A status code only counts as a whole number ("2413 tokens" is not a 413 error).
+        if status in codes:
+            return True
+        return any(re.search(r"(?<!\d)" + str(code) + r"(?!\d)", text) for code in codes)
+
+    if has_code(413) or "request too large" in text or "payload too large" in text:
         return "too_large", None
     is_limit = (
-        name == "RateLimitError" or "429" in text or "rate limit" in text or "rate_limit" in text
+        name == "RateLimitError" or has_code(429) or "rate limit" in text or "rate_limit" in text
         or "tokens per" in text or "requests per" in text or "seconds per" in text
     )
     if is_limit:
         daily = any(k in text for k in ("per day", "(tpd)", "(rpd)", "(asd)", "daily"))
         return ("daily_limit" if daily else "minute_limit"), wait
     if (name in {"APITimeoutError", "APIConnectionError", "InternalServerError"}
-            or any(k in text for k in ("timed out", "timeout", "connection", "502", "503", "504", "500", "overloaded"))):
+            or has_code(500, 502, 503, 504)
+            or any(k in text for k in ("timed out", "timeout", "connection", "overloaded"))):
         return "transient", None
     return "other", None
 
@@ -2227,8 +2259,9 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
     # Clear service request that matches this campaign must not stay "OTHER".
     if (
         call_type == "OTHER" and not spam and status != "NON-QUALIFIED"
-        and (verdict == "campaign" or matches is True)
+        and verdict == "campaign" and matches is not False
         and str(analysis.get("service_requested") or "").strip()
+        and str(analysis.get("caller_intent") or analysis.get("why_called") or "").strip()
     ):
         call_type = "QUALIFIED"
         analysis["call_type_reason"] = f"Caller asked for {campaign_name} service on the matching campaign"
@@ -3362,7 +3395,7 @@ _GENERIC_FOCUS = (
 _BUILTIN_CAMPAIGN_DETAILS = {
     "Rehab & Addiction Treatment": {
         "match_priority": 10,
-        "name_keywords": ["rehab", "detox", "addiction", "mental health", "substance", "treatment"],
+        "name_keywords": ["rehab", "detox", "addiction", "alcohol", "drug", "mental health", "substance"],
         "focus": (
             "Focus on treatment/service requested, caller reason, insurance, location, "
             "qualification, and outcome. Medicaid/Medicare/state/government/public insurance "
@@ -3497,6 +3530,19 @@ def _migrate_saved_config(saved):
     if not isinstance(saved, dict) or not isinstance(saved.get("campaigns"), dict):
         return saved
     saved = copy.deepcopy(saved)
+    # One-time: the word "treatment" alone sent campaigns like "Pest Treatment" to Rehab. Replace it with
+    # more specific words. After the next Save in Campaign Rules this does not run again.
+    meta = saved.setdefault("meta", {})
+    done = list(meta.get("migrations") or [])
+    if "rehab_treatment_keyword" not in done:
+        rehab = saved["campaigns"].get("Rehab & Addiction Treatment")
+        if isinstance(rehab, dict):
+            have = [str(x) for x in rehab.get("name_keywords") or []]
+            kept_words = [x for x in have if x.strip().lower() != "treatment"]
+            lower = {x.lower() for x in kept_words}
+            rehab["name_keywords"] = kept_words + [x for x in ("alcohol", "drug") if x not in lower]
+        done.append("rehab_treatment_keyword")
+        meta["migrations"] = done
     for old, new in _CAMPAIGN_RENAMES.items():
         if old not in saved["campaigns"] or new in saved["campaigns"]:
             continue
@@ -4568,6 +4614,17 @@ def make_sync_progress_callback(container):
     return callback
 
 
+def _cleanup_old_uploads(max_age_hours=2):
+    """Remove old downloaded recordings so the server disk does not fill up."""
+    try:
+        limit = time.time() - max_age_hours * 3600
+        for item in UPLOAD_DIR.iterdir():
+            if item.is_file() and item.suffix.lower() in {".mp3", ".wav"} and item.stat().st_mtime < limit:
+                item.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
     """Process Ringba recordings from the shared Google Sheet.
 
@@ -4625,6 +4682,8 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
             except Exception:
                 pass
 
+        _cleanup_old_uploads()
+
         total_pending = sum(
             1 for row in rows[1:]
             if _row_work_state(
@@ -4661,6 +4720,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
             campaign_to_use = "General Customer Inquiry"
             marker_written = False
             row_finished = False
+            row_audio_path = None
 
             try:
                 campaign_to_use = get_campaign_category(raw_campaign) if raw_campaign else default_campaign_name
@@ -4672,6 +4732,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                      label="Downloading the recording",
                      columns={"G": "working", "H": "working", "K": "waiting", "L": "waiting"})
                 load_audio_url(recording_url)
+                row_audio_path = st.session_state.get("file_path")
 
                 # Very short audio is not sent to Whisper: it becomes "No Voice" (score 30).
                 timeline_data, raw_text_segments = [], []
@@ -4713,7 +4774,10 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                 analysis["campaign_category"] = campaign_to_use
 
                 main_topic = analysis["main_topic"]
-                detailed_summary = add_hangup_to_summary(analysis["long_summary"], hangup_by)
+                detailed_summary = (
+                    analysis["long_summary"] if analysis.get("no_voice")
+                    else add_hangup_to_summary(analysis["long_summary"], hangup_by)
+                )
                 score = calculate_call_quality_score(analysis)
                 analysis["quality_score"] = score
                 qc_report = build_qc_report(analysis)
@@ -4761,6 +4825,12 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                      campaign=campaign_to_use, message=str(e),
                      columns={"G": "error", "H": "error", "K": "error", "L": "error"})
             finally:
+                # The recording is no longer needed once the row is done (or failed).
+                if row_audio_path:
+                    try:
+                        os.remove(row_audio_path)
+                    except OSError:
+                        pass
                 # If the run was stopped half-way (limit reached, or the page reran), remove the
                 # progress icons so the row is picked up again on the next sync.
                 if not row_finished and marker_written:
@@ -5015,7 +5085,7 @@ with st.sidebar:
     if st.button("🔄 Sync & Process Sheet", use_container_width=True):
         with st.spinner("Scanning sheet and processing recordings..."):
             success, message = sync_google_sheet_batch(
-                selected_campaign,
+                "",      # rows with an empty campaign cell use no campaign rules (same as the scheduler)
                 progress_callback=make_sync_progress_callback(sync_progress_container),
             )
             if success:
