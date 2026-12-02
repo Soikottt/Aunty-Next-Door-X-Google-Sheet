@@ -1184,6 +1184,9 @@ def build_summary_instructions(campaign_name):
         "Avoid words like indicated, expressed, inquired, regarding, politely, ensuring, assistance. "
         "Do not start a sentence with 'The call ended with'. If the end matters, say what actually happened "
         "(for example the agent gave a number or transferred the call). Facts only.\n"
+        "WRITE ONLY WHAT HAPPENED: never write what did NOT happen. Do not write that the caller did not schedule, book, "
+        "confirm, agree, decide, enroll or provide something. Mention an appointment, program or booking only if it was "
+        "actually scheduled or confirmed in the call. If it did not happen, say nothing about it.\n"
     )
     plain_block = (
         "\nPLAIN ENGLISH: Write in simple everyday English. Short sentences, common words, no jargon or fancy words "
@@ -1254,6 +1257,35 @@ def _strip_filler(sentence):
     if cleaned and cleaned[-1] not in ".!?":
         cleaned += "."
     return "" if _FILLER_SENTENCE_RE.search(cleaned) else cleaned
+
+
+_NEG_AUX = (
+    r"(?:(?:does|did|do|has|have|had|was|were|is|are|could|would|will)\s*(?:not|n't)"
+    r"|didn't|doesn't|don't|hasn't|haven't|wasn't|weren't|isn't|aren't|never|cannot|can't|couldn't|wouldn't|unable\s+to|failed\s+to)"
+)
+_NEG_VERBS = (
+    r"(?:schedul\w*|book\w*|confirm\w*|commit\w*|decid\w*|agree\w*|enrol\w*|admit\w*|admission|choos\w*|select\w*|"
+    r"arrang\w*|set(?:\s+up)?|provid\w*|giv\w*|shar\w*|mention\w*|state\w*|specif\w*|disclos\w*|accept\w*|proceed\w*)"
+)
+_NEG_CLAUSE_RE = re.compile(
+    r"(?:,\s*|\s+)?(?:(?:and|but|or|while|although|though)\s+)?"
+    r"(?:(?:the\s+)?(?:caller|agent|customer|they|he|she)\s+)?"
+    + _NEG_AUX + r"\s+(?:yet\s+|clearly\s+|actually\s+|ever\s+)?(?:been\s+)?" + _NEG_VERBS + r"\b[^.!?]*"
+    r"|(?:,\s*|\s+)?(?:(?:and|but|or)\s+)?\bno\s+(?:\w+\s+){0,2}?"
+    r"(?:appointments?|bookings?|programs?|admissions?|enrollments?|treatment\s+plans?|commitments?|decisions?|follow[- ]?ups?|next\s+steps?)\b[^.!?]*",
+    re.IGNORECASE,
+)
+
+
+def _strip_negative(sentence):
+    """Drop statements about things that did NOT happen ('did not schedule an appointment or confirm a program')."""
+    match = _NEG_CLAUSE_RE.search(sentence)
+    if not match:
+        return sentence
+    prefix = sentence[:match.start()].strip(" ,;")
+    if len(re.findall(r"[A-Za-z]+", prefix)) < 3:
+        return ""
+    return prefix if prefix[-1] in ".!?" else prefix + "."
 
 
 _BANNED_SUMMARY_RE = re.compile(
@@ -1455,6 +1487,7 @@ def clean_summary_text(text, max_sentences=None, max_chars=None):
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
     sentences = [s for s in (_strip_filler(x) for x in sentences) if s]
+    sentences = [s for s in (_strip_negative(x) for x in sentences) if s]
     sentences = [s for s in (_strip_no_appointment(x) for x in sentences) if s]
     kept, seen = [], set()
     for sentence in sentences:
