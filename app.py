@@ -550,11 +550,11 @@ What delivery date or time does the caller need? Mention if the request is urgen
 Was an appointment, booking, or delivery scheduled? If yes, include the confirmed date and time.
 """,
 
-    "Pest Control & Home Services": """
-What specific home service or pest problem is the caller asking about?
+    "Home Service": """
+What specific home service or problem is the caller asking about (plumbing, pest control, roofing, HVAC, moving or another home service)?
 Is the caller a homeowner or renter?
 What service area or location did the caller mention?
-Was an appointment or inspection scheduled?
+Was an appointment, inspection or technician visit scheduled?
 Did the caller want a quote, service, or was it an unrelated inquiry or wrong number?
 How did the call end?
 Did the agent properly handle and qualify the caller?
@@ -926,7 +926,7 @@ _PHONE_RE = re.compile(r"(?:\+?1[\s.-]?)?\(?\b\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b
 # ------------------------------------------------------------
 # SUMMARY LENGTH BY CALL DURATION (sheet column F) - editable in Campaign Rules
 # ------------------------------------------------------------
-_CALL_CTX = {"duration": None}   # set right before each summary is written
+_CALL_CTX = {"duration": None, "raw_campaign": ""}   # set right before each summary is written
 
 
 def set_call_duration(seconds):
@@ -934,6 +934,11 @@ def set_call_duration(seconds):
         _CALL_CTX["duration"] = float(seconds) if seconds else None
     except (TypeError, ValueError):
         _CALL_CTX["duration"] = None
+
+
+def set_call_campaign(raw_name):
+    """Remember the real Ringba campaign name (sheet column D) of the call being processed."""
+    _CALL_CTX["raw_campaign"] = str(raw_name or "").strip()
 
 
 def _duration_text_to_seconds(text):
@@ -1211,6 +1216,13 @@ def _analysis_prompt(full_transcript, campaign_name, timeline_data=None):
             "is a positive signal only when the caller clearly states it. Never assume the plan type."
         )
 
+    raw_campaign = str(_CALL_CTX.get("raw_campaign") or "").strip()
+    source_note = (
+        f'CALL SOURCE: this call came in on the Ringba campaign "{raw_campaign}" (sheet column D) and belongs to the '
+        f"{campaign_name} campaign. A caller who asks for a service this campaign sells is on the RIGHT campaign: "
+        "matches_campaign = true, never WRONG NUMBER, and never OTHER just because of how the campaign is named.\n"
+    ) if raw_campaign else ""
+
     return f"""You are a pay-per-call QC analyst. Analyze the complete transcript and return ONLY one valid JSON object.
 
 KEYS: long_summary, main_topic, call_type, qualification_status, caller_intent, why_called, service_requested, insurance, location, outcome, spam_robot, spam_confidence, qc_issue, spam_reason, qualification_reason, call_type_reason, detected_service_category, matches_campaign, appointment_set
@@ -1232,7 +1244,7 @@ RULES:
 {spam_rules_text}{insurance_rule}
 
 CAMPAIGN: {campaign_name}
-CAMPAIGN FOCUS (for call_type and qualification only): {campaign_guidance}
+{source_note}CAMPAIGN FOCUS (for call_type and qualification only): {campaign_guidance}
 {summary_instructions}
 Read the whole transcript before writing. Use only facts clearly supported by the transcript.
 
@@ -2212,6 +2224,15 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
             call_type = "OTHER"
         analysis["call_type_reason"] = "Caller did not clearly ask for a different service"
 
+    # Clear service request that matches this campaign must not stay "OTHER".
+    if (
+        call_type == "OTHER" and not spam and status != "NON-QUALIFIED"
+        and (verdict == "campaign" or matches is True)
+        and str(analysis.get("service_requested") or "").strip()
+    ):
+        call_type = "QUALIFIED"
+        analysis["call_type_reason"] = f"Caller asked for {campaign_name} service on the matching campaign"
+
     # ---- 2. Keep call_type and qualification_status consistent ----
     if call_type == "QUALIFIED" and status == "NON-QUALIFIED":
         call_type = "NON-QUALIFIED"
@@ -2611,7 +2632,7 @@ FAMILY_KEYWORDS = {
         r"\bportable (?:toilet|restroom|bathroom)s?\b",
         r"\b(?:10|15|20|30|40)[\s-]*(?:yard|yd)s?\b", r"\bdebris\b", r"\bjunk removal\b", r"\bdemolition\b",
     ],
-    "Pest Control & Home Services": [
+    "Home Service": [
         r"\bpest\w*", r"\btermites?\b", r"\bcockroach\w*|\broach(?:es)?\b", r"\bbed ?bugs?\b",
         r"\brodents?\b|\bmice\b|\brats?\b", r"\bexterminat\w*", r"\broof(?:ing|er|ers)?\b",
         r"\bplumb\w*", r"\bhvac\b|\bair conditioning\b|\bfurnace\b",
@@ -2759,7 +2780,7 @@ _QUAL_INFO_RES = {
     "Dumpster & Porta Potty Services": re.compile(
         r"\b(?:10|15|20|30|40)[\s-]*(?:yard|yd)s?\b|\bdeliver\w*\b|\baddress\b|\bresidential\b|\bcommercial\b|\bconstruction\b",
         re.IGNORECASE),
-    "Pest Control & Home Services": re.compile(
+    "Home Service": re.compile(
         r"\bhome ?owner\b|\bi own\b|\brent(?:er|ing)?\b|\blandlord\b|\bsquare (?:feet|foot)\b|\bsq\.? ?ft\b",
         re.IGNORECASE),
     "Insurance (Health / Auto / Home)": re.compile(
@@ -3373,14 +3394,16 @@ _BUILTIN_CAMPAIGN_DETAILS = {
             "residential", "commercial", "construction",
         ],
     },
-    "Pest Control & Home Services": {
+    "Home Service": {
         "match_priority": 30,
-        "name_keywords": ["pest", "roofing", "roof", "home service", "plumbing", "hvac", "moving"],
-        "focus": "Focus on the home/pest problem, service requested, homeowner/renter status, location, quote, appointment, and outcome.",
+        "name_keywords": ["home service", "plumb", "plumbing", "pest", "roofing", "roof", "hvac", "moving"],
+        "focus": "Home Service covers plumbing, pest control, roofing, HVAC, moving and other home services. A caller asking for any of these is on the right campaign. Focus on the service requested, the problem, homeowner/renter status, location, quote, appointment or technician visit, and outcome.",
         "service_keywords": [
             "pest*", "termite", "cockroach*", "roach", "bed bug", "rodent", "mice", "rat",
             "exterminat*", "roof*", "plumb*", "hvac", "air conditioning", "furnace",
             "moving company", "mover", "ant",
+            "sump pump", "water heater", "leak*", "drain*", "clog*", "pipe*", "faucet",
+            "sewer", "garbage disposal", "toilet",
         ],
         "qual_keywords": ["homeowner", "i own", "rent*", "landlord", "square feet", "sq ft"],
     },
@@ -3466,8 +3489,36 @@ def _default_qc_config():
     }
 
 
+_CAMPAIGN_RENAMES = {"Pest Control & Home Services": "Home Service"}
+
+
+def _migrate_saved_config(saved):
+    """Renames old campaign names inside saved settings and refreshes the Home Service rules once."""
+    if not isinstance(saved, dict) or not isinstance(saved.get("campaigns"), dict):
+        return saved
+    saved = copy.deepcopy(saved)
+    for old, new in _CAMPAIGN_RENAMES.items():
+        if old not in saved["campaigns"] or new in saved["campaigns"]:
+            continue
+        saved["campaigns"] = {(new if k == old else k): v for k, v in saved["campaigns"].items()}
+        camp = saved["campaigns"][new]
+        builtin = _BUILTIN_CAMPAIGN_DETAILS[new]
+        if str(camp.get("focus", "")).startswith("Focus on the home/pest problem"):
+            camp["focus"] = builtin["focus"]
+        rules = str(camp.get("qc_note_rules", ""))
+        if "pest problem" in rules and "plumbing" not in rules:
+            camp["qc_note_rules"] = _BUILTIN_CAMPAIGN_QC[new]
+            camp.pop("qc_questions", None)
+        for field in ("name_keywords", "service_keywords"):
+            have = [str(x) for x in camp.get(field) or []]
+            lower = {h.lower() for h in have}
+            camp[field] = have + [x for x in builtin[field] if x.lower() not in lower]
+    return saved
+
+
 def _merge_config(saved, defaults):
     """Saved settings on top of the built-in defaults (new settings added later still get a value)."""
+    saved = _migrate_saved_config(saved)
     cfg = copy.deepcopy(defaults)
     if not isinstance(saved, dict):
         return cfg
@@ -4652,6 +4703,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                          label=f"Finishing locally ({mode.replace('_', ' ')}, no AI tokens used)",
                          columns={"G": "working", "H": "working", "K": "working", "L": "working"})
 
+                set_call_campaign(raw_campaign)
                 set_call_duration(_duration_text_to_seconds(duration_text) or st.session_state.get("duration_sec"))
                 analysis = generate_call_analysis_groq(
                     full_transcript_str,
