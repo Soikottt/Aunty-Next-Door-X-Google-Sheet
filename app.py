@@ -1632,7 +1632,7 @@ DEFAULT_API_SETTINGS = {
     "llm_provider": "Groq",         # AI used for summaries + call analysis (name only; Groq or a name from secrets)
     "stt_provider": "Groq",         # AI used for transcription
     "fallback_to_groq": False,      # use Groq when the chosen AI is at its limit on every key
-    "daily_audio_seconds": 25000,   # Whisper audio seconds per day (0 = no check). Check your Groq console for the real limit.
+    "daily_audio_seconds": 0,       # Whisper audio seconds per day (0 = no check). Set it a bit under your real Groq limit if you want a stop before Groq refuses.
 }
 
 USAGE_PATH = Path("api_usage.json")
