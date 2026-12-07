@@ -275,6 +275,7 @@ def create_first_admin(name: str, email: str, password: str):
             (name.strip(), email.lower().strip(), hash_password(password))
         )
         conn.execute("COMMIT")
+        _push_users_to_sheet()
         return True, "Administrator created. Please log in."
     except Exception as exc:
         try:
@@ -315,6 +316,7 @@ def register_user(name: str, email: str, password: str, is_admin: int = 0):
             (name, email.lower().strip(), pwd_hash, is_admin)
         )
         conn.commit()
+        _push_users_to_sheet()
         return True, "Account created successfully! Please log in."
     except sqlite3.IntegrityError:
         return False, "An account with this email already exists."
@@ -333,11 +335,14 @@ def authenticate_user(email: str, password: str):
     )
     user = c.fetchone()
     if user and verify_password(password, user[4]):
-        if not str(user[4]).startswith("scrypt$"):      # upgrade an old SHA-256 hash after a correct login
+        upgraded = not str(user[4]).startswith("scrypt$")
+        if upgraded:      # upgrade an old SHA-256 hash after a correct login
             c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), user[0]))
         c.execute("DELETE FROM login_attempts WHERE email = ?", (email_clean,))
         conn.commit()
         conn.close()
+        if upgraded:
+            _push_users_to_sheet()
         return {"id": user[0], "name": user[1], "email": user[2], "is_admin": bool(user[3])}
 
     # Wrong email or password: count it, and lock the email for a while after too many failures.
@@ -368,6 +373,7 @@ def update_user_profile(user_id: int, new_name: str, new_email: str, new_passwor
         else:
             c.execute("UPDATE users SET name = ?, email = ? WHERE id = ?", (new_name, new_email.lower().strip(), user_id))
         conn.commit()
+        _push_users_to_sheet()
         return True, "Profile updated successfully!"
     except sqlite3.IntegrityError:
         return False, "Email address is already in use by another account."
@@ -388,6 +394,7 @@ def admin_toggle_role(user_id: int, make_admin: bool):
     c.execute("UPDATE users SET is_admin = ? WHERE id = ?", (1 if make_admin else 0, user_id))
     conn.commit()
     conn.close()
+    _push_users_to_sheet()
 
 def admin_reset_password(user_id: int, new_password: str):
     conn = sqlite3.connect(DB_PATH)
@@ -396,6 +403,7 @@ def admin_reset_password(user_id: int, new_password: str):
     c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pwd_hash, user_id))
     conn.commit()
     conn.close()
+    _push_users_to_sheet()
 
 def admin_delete_user(user_id: int):
     conn = sqlite3.connect(DB_PATH)
@@ -403,6 +411,89 @@ def admin_delete_user(user_id: int):
     c.execute("DELETE FROM users WHERE id = ?", (user_id,))
     conn.commit()
     conn.close()
+    _push_users_to_sheet()
+
+# ------------------------------------------------------------
+# USER STORAGE THAT SURVIVES REBOOTS
+# Streamlit Cloud wipes users.db (local disk) on every reboot / redeploy / sleep, so users are also kept in a
+# Google Sheet tab and restored at startup. Optional secret USERS_SHEET_NAME = the name of a PRIVATE spreadsheet
+# (shared only with your service account). Without it, the tab "Users_Store" in the QC sheet is used.
+# ------------------------------------------------------------
+USERS_STORE_TAB = "Users_Store"
+_USERS_SYNC = {"ready": False, "dirty": False, "last_try": 0.0}
+
+
+def _users_store_ws():
+    gc = get_google_client()
+    custom = _secret_or_env("USERS_SHEET_NAME")
+    sheet = gc.open(custom or QC_CONFIG_SHEET_NAME)
+    try:
+        return sheet.worksheet(USERS_STORE_TAB)
+    except Exception:
+        return sheet.add_worksheet(title=USERS_STORE_TAB, rows=200, cols=5)
+
+
+def _local_users_rows():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute("SELECT email, name, password_hash, is_admin FROM users ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def _push_users_to_sheet():
+    """Copy all users to the Google Sheet. Never raises. Does nothing until the first restore has worked,
+    so a failed restore can never overwrite the saved users with an empty list."""
+    if not _USERS_SYNC["ready"]:
+        _USERS_SYNC["dirty"] = True
+        return False
+    try:
+        rows = [["email", "name", "password_hash", "is_admin"]] + [
+            [r[0], r[1], r[2], int(r[3] or 0)] for r in _local_users_rows()]
+        ws = _users_store_ws()
+        ws.clear()
+        ws.update(values=rows, range_name="A1")
+        _USERS_SYNC["dirty"] = False
+        return True
+    except Exception as exc:
+        _USERS_SYNC["dirty"] = True
+        print(f"[auth] Could not back up users to Google Sheets ({type(exc).__name__})")
+        return False
+
+
+def ensure_users_restored():
+    """Called on every page load. Restores users from the sheet after a reboot, retries a failed backup."""
+    now = time.time()
+    if _USERS_SYNC["ready"]:
+        if _USERS_SYNC["dirty"]:
+            _push_users_to_sheet()
+        return
+    if now - _USERS_SYNC["last_try"] < 60:
+        return
+    _USERS_SYNC["last_try"] = now
+    try:
+        ws = _users_store_ws()
+        values = ws.get_all_values()
+    except Exception as exc:
+        print(f"[auth] Could not read saved users from Google Sheets ({type(exc).__name__})")
+        return
+    saved = [r for r in values[1:] if len(r) >= 3 and r[0].strip() and r[2].strip()]
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        for r in saved:
+            is_admin = 1 if (len(r) > 3 and str(r[3]).strip() in ("1", "True", "true")) else 0
+            conn.execute(
+                "INSERT INTO users (name, email, password_hash, is_admin) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(email) DO UPDATE SET name = excluded.name, "
+                "password_hash = excluded.password_hash, is_admin = excluded.is_admin",
+                (r[1].strip() or r[0].strip(), r[0].lower().strip(), r[2].strip(), is_admin))
+        conn.commit()
+    finally:
+        conn.close()
+    _USERS_SYNC["ready"] = True
+    if not saved or _USERS_SYNC["dirty"]:
+        _push_users_to_sheet()          # first run / users created before backup existed
+
 
 RESET_GENERIC_MESSAGE = "If an account exists for that email, a verification code has been sent."
 
@@ -538,6 +629,7 @@ def reset_password_with_code(email: str, code: str, new_password: str):
     conn.commit()
     conn.close()
 
+    _push_users_to_sheet()
     return True, "Password reset successfully! You can now log in with your new password."
 
 init_db()
@@ -5281,6 +5373,8 @@ div.stButton > button[kind="primary"] {{ background: #2563eb !important; color: 
 # ============================================================
 # AUTHENTICATION SCREEN (LOGIN / SIGN UP / FORGOT PASSWORD)
 # ============================================================
+
+ensure_users_restored()
 
 if not st.session_state.logged_in_user:
     st.markdown("## Welcome to **Aunty Next DOOR**")
