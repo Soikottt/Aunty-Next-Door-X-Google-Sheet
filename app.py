@@ -1361,7 +1361,9 @@ _BANNED_SUMMARY_RE = re.compile(
     r"|\bno referral\b|\bnot clear\b|\bthe transcript\b|\bas an ai\b|\bqc questions?\b"
     r"|\bno (?:appointment|treatment)\b[^.!?]{0,40}\b(?:decision|made|booked|scheduled|set)\b"
     r"|\b(?:said|says|greeted|greeting)\s+(?:hello|hi|hey|good (?:morning|afternoon|evening))\b"
-    r"|\bthanked (?:the )?(?:caller|agent)\b",
+    r"|\bthanked (?:the )?(?:caller|agent)\b"
+    r"|\b(?:did not|didn't|does not|doesn't|never)\s+(?:clearly\s+)?(?:provide|give|state|mention|say|share|specify)\s+(?:any\s+)?"
+    r"(?:information|details?|request|service)\b",
     re.IGNORECASE,
 )
 _PHONE_RE = re.compile(r"(?:\+?1[\s.-]?)?\(?\b\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b")
@@ -1670,7 +1672,7 @@ def _analysis_prompt(full_transcript, campaign_name, timeline_data=None):
 
     return f"""You are a pay-per-call QC analyst. Analyze the complete transcript and return ONLY one valid JSON object.
 
-KEYS: long_summary, main_topic, call_type, qualification_status, caller_intent, why_called, service_requested, insurance, location, outcome, spam_robot, spam_confidence, qc_issue, spam_reason, qualification_reason, call_type_reason, detected_service_category, matches_campaign, appointment_set
+KEYS: long_summary, main_topic, call_type, qualification_status, caller_intent, why_called, service_requested, insurance, location, outcome, spam_robot, spam_confidence, qc_issue, spam_reason, qualification_reason, call_type_reason, detected_service_category, matches_campaign, appointment_set, insurance_bold
 
 VALUES:
 - call_type: {call_type_values}
@@ -1679,6 +1681,7 @@ VALUES:
 - detected_service_category: the service the CALLER asked for, from the caller's own words (not the campaign). One of: {service_categories}, OTHER, UNCLEAR.
 - matches_campaign: true / false / "unclear". Is the caller's requested SERVICE TYPE this campaign's service? (Never about insurance or eligibility.)
 - appointment_set: true only if an appointment, booking, delivery, consultation or warm transfer was clearly confirmed.
+- insurance_bold: list of the insurance company or plan names the CALLER clearly said they have, each copied EXACTLY as it is written in long_summary. [] if none. Leave out insurance only the agent mentioned and insurance the caller said they do not have. This key must not change how long_summary is written.
 
 RULES:
 - Use only facts in the transcript; never guess. An agent's question is NOT the caller's answer: caller details (insurance, needs, location) must come from the caller.
@@ -2735,6 +2738,21 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
     return analysis
 
 
+def _short_call_note(full_transcript, timeline_data=None):
+    """Plain factual note for a short call when no summary sentence is left after cleaning.
+    Uses the real caller / agent channels when they are known."""
+    speakers = {x.get("speaker") for x in (timeline_data or []) if str(x.get("line", "")).strip()}
+    if speakers == {"Agent"}:
+        return "The agent spoke, but the caller did not respond."
+    if speakers == {"Caller"}:
+        return "The caller spoke, but the agent did not respond."
+    words = str(full_transcript or "").split()
+    if not words or len(words) > 40:
+        return ""
+    snippet = " ".join(words[:25]) + ("..." if len(words) > 25 else "")
+    return f'Short call. The recording only says: "{snippet}"'
+
+
 def _derive_analysis_flags(analysis, full_transcript, timeline_data=None, campaign_name=""):
     """Derive scoring/report flags in Python instead of spending AI tokens on them."""
     call_type = str(analysis.get("call_type", "OTHER") or "OTHER").strip().upper()
@@ -2782,7 +2800,8 @@ def _derive_analysis_flags(analysis, full_transcript, timeline_data=None, campai
         _to_bool(analysis.get("spam_robot")) or str(analysis.get("call_type", "")).strip().upper() == "SPAM / ROBOT"
     ) else {}
     analysis["long_summary"] = clean_summary_text(analysis["long_summary"], **_spam_caps) or (
-        NO_VOICE_SUMMARY if analysis["no_voice"] else "Call details were not clear enough to summarize."
+        NO_VOICE_SUMMARY if analysis["no_voice"]
+        else (_short_call_note(full_transcript, timeline_data) or "Call details were not clear enough to summarize.")
     )
     analysis["main_topic"] = clean_main_topic(analysis["main_topic"]) or (
         NO_VOICE_TOPIC if analysis["no_voice"] else "No clear caller topic identified."
@@ -4984,38 +5003,42 @@ def _write_row_cells(worksheet, row_number, g, h, k, l):
     )
 
 
-_INSURANCE_GENERIC_TERMS = {
-    "private", "employer", "employee", "commercial", "company insurance", "company plan", "group insurance",
-    "group plan", "insurance through work", "state insurance", "state-funded", "state funded", "state plan",
-    "state program", "government insurance", "government-funded", "government funded", "government plan",
-    "government program", "public insurance", "public plan", "public health insurance", "county insurance",
-    "county-funded", "county funded", "marketplace",
-}
+def _norm_alnum(text):
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
 
 
-def _insurance_name_spans(text):
-    """(start, end) of every insurance NAME in the text (Medicaid, Aetna, Blue Cross...). Generic words are skipped.
-    The names come from the insurance word lists in Campaign Rules."""
-    names = {str(t).strip() for t in list(GOVERNMENT_TERMS) + list(PRIVATE_TERMS)
-             if str(t).strip() and str(t).strip().lower() not in _INSURANCE_GENERIC_TERMS}
-    if not names or not text:
+def _insurance_name_spans(text, names, transcript=""):
+    """(start, end) of each insurance name the caller said they have, found inside the summary text.
+    A name counts only if it really appears in the summary AND in the transcript (so a made-up name is never bolded)."""
+    if not text or not isinstance(names, (list, tuple)):
         return []
-    ordered = sorted(names, key=len, reverse=True)
-    pattern = r"\b(?:" + "|".join(r"\s+".join(re.escape(w) for w in n.split()) for n in ordered) + r")\b"
-    spans = [list(m.span()) for m in re.finditer(pattern, text, re.IGNORECASE)]
+    transcript_norm = _norm_alnum(transcript)
+    spans = []
+    for name in names:
+        name = " ".join(str(name or "").split())
+        if len(name) < 3 or len(name) > 60 or name.lower() in {"insurance", "health insurance", "private insurance"}:
+            continue
+        if transcript_norm and _norm_alnum(name) not in transcript_norm:
+            continue
+        pattern = r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(w) for w in name.split()) + r"(?![A-Za-z0-9])"
+        spans += [list(m.span()) for m in re.finditer(pattern, text, re.IGNORECASE)]
+    spans.sort()
     merged = []
-    for a, b in spans:
-        if merged and not text[merged[-1][1]:a].strip():      # "Blue Cross Blue Shield" = one bold name
-            merged[-1][1] = b
+    for a_, b_ in spans:
+        if merged and a_ <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b_)
+        elif merged and not text[merged[-1][1]:a_].strip():
+            merged[-1][1] = b_
         else:
-            merged.append([a, b])
+            merged.append([a_, b_])
     return merged
 
 
-def _bold_insurance_in_summary(worksheet, row_number, text):
-    """Makes ONLY the insurance name bold inside the Summary cell (column G). Never stops the row if it fails."""
+def _bold_insurance_in_summary(worksheet, row_number, text, names=None, transcript=""):
+    """Makes ONLY the insurance names the caller said they have bold inside the Summary cell (column G).
+    Never stops the row if it fails."""
     try:
-        spans = _insurance_name_spans(text)
+        spans = _insurance_name_spans(text, names, transcript)
         if not spans:
             return
 
@@ -5023,10 +5046,10 @@ def _bold_insurance_in_summary(worksheet, row_number, text):
             return len(text[:i].encode("utf-16-le")) // 2
 
         marks = {0: {"bold": False}}
-        for a, b in spans:
-            marks[u16(a)] = {"bold": True}
-            if b < len(text):
-                marks[u16(b)] = {"bold": False}
+        for a_, b_ in spans:
+            marks[u16(a_)] = {"bold": True}
+            if b_ < len(text):
+                marks[u16(b_)] = {"bold": False}
         runs = [{"startIndex": k, "format": v} for k, v in sorted(marks.items())]
         body = {"requests": [{"updateCells": {
             "rows": [{"values": [{"userEnteredValue": {"stringValue": text}, "textFormatRuns": runs}]}],
@@ -5284,7 +5307,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                     score,
                     analysis,
                 )
-                _bold_insurance_in_summary(worksheet, index, detailed_summary)
+                _bold_insurance_in_summary(worksheet, index, detailed_summary, analysis.get("insurance_bold"), full_transcript_str)
 
                 row_finished = True
                 processed_count += 1
