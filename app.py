@@ -1102,55 +1102,90 @@ def _prepare_audio_for_whisper(path):
         return f.read(), os.path.basename(path)
 
 
+CHUNK_MS = 10 * 60 * 1000          # each piece sent to Whisper is at most 10 minutes (about 4 MB), so any call length works
+_LOAD_PARAMS = ["-ar", "16000"]    # decode at 16 kHz right away: 5x less memory for long calls
+
+
+def _split_points(sound, chunk_ms=CHUNK_MS):
+    """Cut points (ms) so no piece is longer than chunk_ms. Cuts happen in a quiet moment when one is near."""
+    from pydub.silence import detect_silence
+    points, pos, total = [0], 0, len(sound)
+    while total - pos > chunk_ms:
+        end = pos + chunk_ms
+        window_start = max(end - 20000, pos + 1)
+        try:
+            quiet = detect_silence(sound[window_start:end], min_silence_len=300, silence_thresh=-40)
+        except Exception:
+            quiet = []
+        cut = window_start + (quiet[-1][0] + quiet[-1][1]) // 2 if quiet else end
+        cut = min(max(cut, pos + 1), end)
+        points.append(cut)
+        pos = cut
+    points.append(total)
+    return points
+
+
+def _whisper_segments(sound, name, keys, drop_silence=False):
+    """Transcribe audio of ANY length. Returns [(start_sec, end_sec, text)] for the whole recording."""
+    sound = sound.set_channels(1).set_frame_rate(16000)
+    points = _split_points(sound)
+    out = []
+    for i in range(len(points) - 1):
+        start_ms, end_ms = points[i], points[i + 1]
+        piece = sound[start_ms:end_ms]
+        buf = io.BytesIO()
+        piece.export(buf, format="mp3", bitrate="48k")
+        data = buf.getvalue()
+        if len(data) > MAX_WHISPER_BYTES:
+            raise RuntimeError("An audio piece is still over the 25 MB Whisper limit.")
+        duration = len(piece) / 1000.0
+        ensure_audio_budget(duration)
+        file_name = f"{name}_{i + 1}.mp3"
+
+        def _call(client, label, data=data, file_name=file_name):
+            return client.audio.transcriptions.create(
+                file=(file_name, data), model=_stt_model(),
+                response_format="verbose_json", language="en")
+
+        tr = _with_key_fallback(_call, "WHISPER", kind="stt", keys=keys, timeout=GROQ_WHISPER_TIMEOUT_SEC)
+        try:
+            record_stt_usage(duration)
+        except Exception:
+            pass
+
+        offset = start_ms / 1000.0
+        segments = getattr(tr, "segments", None)
+        if segments:
+            for seg in segments:
+                g = (lambda k, d=None, seg=seg: seg.get(k, d)) if isinstance(seg, dict) else (lambda k, d=None, seg=seg: getattr(seg, k, d))
+                text = (g("text", "") or "").strip()
+                if not text or (drop_silence and (g("no_speech_prob", 0) or 0) > 0.6):
+                    continue
+                out.append((offset + float(g("start", 0.0) or 0), offset + float(g("end", 0.0) or 0), text))
+        else:
+            full_text = (getattr(tr, "text", "") or "").strip()
+            if full_text:
+                out.append((offset, offset + duration, full_text))
+    return out
+
+
 def transcribe_groq_whisper(audio_file_path):
     stt_keys = list(GROQ_API_KEYS) or ([GROQ_API_KEY] if GROQ_API_KEY else [])
     if not stt_keys and _active_provider("stt") == "Groq":
         raise RuntimeError("Groq API key not found. Configure Aunty_NEXT_DOOR_API_PRIMARY.")
 
-    ensure_audio_budget(float(st.session_state.get("duration_sec") or 0))
-    audio_bytes, file_name = _prepare_audio_for_whisper(audio_file_path)
-    if len(audio_bytes) > MAX_WHISPER_BYTES:
-        raise RuntimeError("Recording is over the 25 MB Whisper limit even after compression.")
-
-    def _transcribe(client, label):
-        return client.audio.transcriptions.create(
-            file=(file_name, audio_bytes),
-            model=_stt_model(),
-            response_format="verbose_json",
-            language="en",
-        )
-
-    # Uses the first key that still has quota; limit errors stop the run instead of looping.
-    transcription = _with_key_fallback(
-        _transcribe, "WHISPER", kind="stt", keys=stt_keys, timeout=GROQ_WHISPER_TIMEOUT_SEC
-    )
-    try:
-        record_stt_usage(getattr(transcription, "duration", None) or st.session_state.get("duration_sec") or 0)
-    except Exception:
-        pass
+    sound = AudioSegment.from_file(audio_file_path, parameters=_LOAD_PARAMS)
+    segments = _whisper_segments(sound, Path(audio_file_path).stem, stt_keys, drop_silence=False)
 
     timeline_data = []
     raw_text_segments = []
-
-    segments = getattr(transcription, "segments", None)
-    if segments:
-        for seg in segments:
-            start_t = seg.get("start", 0.0) if isinstance(seg, dict) else seg.start
-            end_t = seg.get("end", 0.0) if isinstance(seg, dict) else seg.end
-            text_value = seg.get("text", "").strip() if isinstance(seg, dict) else seg.text.strip()
-            if text_value:
-                timeline_data.append({
-                    "time": f"{format_time(start_t)} – {format_time(end_t)}",
-                    "speaker": "Unknown",
-                    "line": text_value,
-                })
-                raw_text_segments.append(text_value)
-    else:
-        full_text = getattr(transcription, "text", "").strip()
-        if full_text:
-            timeline_data.append({"time": "00:00 – 00:00", "speaker": "Unknown", "line": full_text})
-            raw_text_segments.append(full_text)
-
+    for start_t, end_t, text_value in segments:
+        timeline_data.append({
+            "time": f"{format_time(start_t)} – {format_time(end_t)}",
+            "speaker": "Unknown",
+            "line": text_value,
+        })
+        raw_text_segments.append(text_value)
     return timeline_data, raw_text_segments
 
 
@@ -1162,36 +1197,9 @@ def _channel_has_speech(seg, min_speech_ms=800):
     return sum(b - a for a, b in spans) >= min_speech_ms
 
 
-def _whisper_channel(seg, name):
-    buf = io.BytesIO()
-    seg.set_frame_rate(16000).export(buf, format="mp3", bitrate="48k")
-    audio_bytes = buf.getvalue()
-    if len(audio_bytes) > MAX_WHISPER_BYTES:
-        raise RuntimeError("Channel is over the 25 MB Whisper limit even after compression.")
-    duration = len(seg) / 1000.0
-    ensure_audio_budget(duration)
-    keys = list(GROQ_API_KEYS)
-
-    def _call(client, label):
-        return client.audio.transcriptions.create(
-            file=(name, audio_bytes), model=_stt_model(),
-            response_format="verbose_json", language="en")
-
-    tr = _with_key_fallback(_call, "WHISPER", kind="stt", keys=keys, timeout=GROQ_WHISPER_TIMEOUT_SEC)
-    record_stt_usage(duration)
-
-    out = []
-    for s in (getattr(tr, "segments", None) or []):
-        g = (lambda k, d=None: s.get(k, d)) if isinstance(s, dict) else (lambda k, d=None: getattr(s, k, d))
-        text = (g("text", "") or "").strip()
-        if text and (g("no_speech_prob", 0) or 0) <= 0.6:    # drops Whisper's silence hallucinations
-            out.append((float(g("start", 0.0)), float(g("end", 0.0)), text))
-    return out
-
-
 def transcribe_dual_channel(audio_path):
     """Left = Caller, right = Agent. Returns None for mono / fake-stereo files (the caller then uses the mono path)."""
-    sound = AudioSegment.from_file(audio_path)
+    sound = AudioSegment.from_file(audio_path, parameters=_LOAD_PARAMS)
     if sound.channels != 2:
         return None
     left, right = sound.split_to_mono()
@@ -1201,7 +1209,7 @@ def transcribe_dual_channel(audio_path):
     items = []
     for speaker, seg in chans.items():
         if _channel_has_speech(seg):
-            for start, end, text in _whisper_channel(seg, f"{speaker.lower()}.mp3"):
+            for start, end, text in _whisper_segments(seg, speaker.lower(), list(GROQ_API_KEYS), drop_silence=True):
                 items.append((start, end, speaker, text))
     items.sort(key=lambda x: x[0])
 
@@ -4976,6 +4984,60 @@ def _write_row_cells(worksheet, row_number, g, h, k, l):
     )
 
 
+_INSURANCE_GENERIC_TERMS = {
+    "private", "employer", "employee", "commercial", "company insurance", "company plan", "group insurance",
+    "group plan", "insurance through work", "state insurance", "state-funded", "state funded", "state plan",
+    "state program", "government insurance", "government-funded", "government funded", "government plan",
+    "government program", "public insurance", "public plan", "public health insurance", "county insurance",
+    "county-funded", "county funded", "marketplace",
+}
+
+
+def _insurance_name_spans(text):
+    """(start, end) of every insurance NAME in the text (Medicaid, Aetna, Blue Cross...). Generic words are skipped.
+    The names come from the insurance word lists in Campaign Rules."""
+    names = {str(t).strip() for t in list(GOVERNMENT_TERMS) + list(PRIVATE_TERMS)
+             if str(t).strip() and str(t).strip().lower() not in _INSURANCE_GENERIC_TERMS}
+    if not names or not text:
+        return []
+    ordered = sorted(names, key=len, reverse=True)
+    pattern = r"\b(?:" + "|".join(r"\s+".join(re.escape(w) for w in n.split()) for n in ordered) + r")\b"
+    spans = [list(m.span()) for m in re.finditer(pattern, text, re.IGNORECASE)]
+    merged = []
+    for a, b in spans:
+        if merged and not text[merged[-1][1]:a].strip():      # "Blue Cross Blue Shield" = one bold name
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def _bold_insurance_in_summary(worksheet, row_number, text):
+    """Makes ONLY the insurance name bold inside the Summary cell (column G). Never stops the row if it fails."""
+    try:
+        spans = _insurance_name_spans(text)
+        if not spans:
+            return
+
+        def u16(i):                      # Google Sheets counts characters in UTF-16 units
+            return len(text[:i].encode("utf-16-le")) // 2
+
+        marks = {0: {"bold": False}}
+        for a, b in spans:
+            marks[u16(a)] = {"bold": True}
+            if b < len(text):
+                marks[u16(b)] = {"bold": False}
+        runs = [{"startIndex": k, "format": v} for k, v in sorted(marks.items())]
+        body = {"requests": [{"updateCells": {
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": text}, "textFormatRuns": runs}]}],
+            "fields": "userEnteredValue,textFormatRuns",
+            "start": {"sheetId": worksheet.id, "rowIndex": row_number - 1, "columnIndex": 6},
+        }}]}
+        _sheet_write(worksheet.spreadsheet.batch_update, body)
+    except Exception as exc:
+        print(f"Could not bold the insurance name in row {row_number} ({type(exc).__name__})")
+
+
 def make_sync_progress_callback(container):
     """Live progress panel for the app. Returns a callback for sync_google_sheet_batch()."""
     with container:
@@ -5222,6 +5284,7 @@ def sync_google_sheet_batch(default_campaign_name="", progress_callback=None):
                     score,
                     analysis,
                 )
+                _bold_insurance_in_summary(worksheet, index, detailed_summary)
 
                 row_finished = True
                 processed_count += 1
