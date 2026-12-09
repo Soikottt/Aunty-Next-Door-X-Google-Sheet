@@ -904,6 +904,11 @@ Did the agent properly handle and qualify the caller?
 }
 
 
+CAMPAIGN_QC_QUESTIONS["ACA Health Insurance"] = 'Write a short, natural, human-written QC note for the ACA Health Insurance call using simple English. Keep the summary concise. Combine related information into one sentence when possible. Do not repeat the same action or information. Prefer 2 short sentences over one long sentence.\n\nUse ONLY information that is clearly stated in the transcript. Never guess, assume, interpret, or fill in missing information from context. If something was not said on the call, do not add it. If speech is unclear or garbled, skip that information.\n\nClarify each speaker\'s perspective: Always identify who said the information. An agent\'s question is NOT the caller\'s answer. If the caller answers the agent\'s question, use the caller\'s answer. If only the agent mentions something and the caller does not confirm it, do not present it as the caller\'s information.\n\nCAMPAIGN REQUIREMENTS (very important for this note): the caller must be looking for a health insurance plan, must have a yearly income over $20,000 (any amount over $20K), and must have no Medicare, no Medicaid and no active insurance.\nAlways include what the caller clearly said about these: whether they are looking for a health plan or already have coverage, their yearly (household) income exactly as stated, and their current coverage (Medicare, Medicaid, active insurance, or no insurance).\nIf the caller clearly does not meet one of them, say it in plain words, for example "The caller said they have Medicaid." or "The caller said they make 15,000 a year."\nIf a requirement was never discussed, skip it.\n\nFocus only on clearly understood information, such as:\n**Reason for calling**, and whether the caller is looking for a health insurance plan or already has coverage\n**Caller\'s yearly household income**, state of residence and household size, only if clearly stated\n**What the agent offered**: always write the insurance company and plan name and every amount the agent clearly stated (monthly premium, deductible, copays, medication costs)\nWhether the caller confirmed identity details (full name, date of birth) and gave an email address. Write only that they confirmed or gave it. Never write the actual name, birth date or email.\nWhether the caller understood and agreed to the plan benefits\nWhether the caller agreed to enroll, declined, needed more time, or asked for a callback\nWhether the application was submitted and approved or confirmed, only if clearly said\nCoverage start date, welcome package or follow-up, only if clearly said\nHow the call ended and any next step\n\nDo not assume enrollment, approval, consent or agreement unless it is clearly confirmed in the transcript.\nDo not write what was not said. Do not mention missing information.\n\nWrite ONE short paragraph only. No bullets, headings, or sections. Keep it simple, natural and focused on the actual conversation, like a human-written QC note.\n'
+
+CAMPAIGN_QC_QUESTIONS["Airline"] = "Write a short, natural, human-written QC note for the Airline call using simple English. Keep the summary concise. Combine related information into one sentence when possible. Do not repeat the same action or information. Prefer 2 short sentences over one long sentence.\n\nUse ONLY information that is clearly stated in the transcript. Never guess, assume, interpret, or fill in missing information from context. If something was not said on the call, do not add it. If speech is unclear or garbled, skip that information.\n\nClarify each speaker's perspective: Always identify who said the information. An agent's question is NOT the caller's answer. If the caller answers the agent's question, use the caller's answer. If only the agent mentions something and the caller does not confirm it, do not present it as the caller's information.\n\nA flight call and an Airline call are the same thing. A caller asking to book a flight, get a price or find a deal is on the right campaign. Never describe a flight request as the wrong service or a wrong number.\n\nFocus only on clearly understood information, such as:\n**Reason for calling** (book a new flight, get a price, change or cancel a booking, refund, flight status, baggage, other)\n**Airline**, only if the caller or agent names one\n**Trip details**: where from and where to, travel dates, one way or round trip, number of travelers, only if clearly stated\n**Price or fare** the agent quoted, write the amount\nWhether the caller wanted to book, was only checking prices, said they could not afford it, or needed more time\nWhether a booking was made or the caller was transferred, only if it clearly happened\nWhether the call was about an existing reservation\nHow the call ended and any next step\n\nDo not assume a booking, payment or transfer unless it is clearly confirmed in the transcript.\nDo not write what was not said. Do not mention missing information.\n\nWrite ONE short paragraph only. No bullets, headings, or sections. Keep it simple, natural and focused on the actual conversation, like a human-written QC note.\n"
+
+
 # ============================================================
 # DEFAULT QC QUESTIONS
 # ============================================================
@@ -1663,6 +1668,19 @@ def _analysis_prompt(full_transcript, campaign_name, timeline_data=None):
             "is a positive signal only when the caller clearly states it. Never assume the plan type."
         )
 
+    custom_insurance = str(campaign_setting(campaign_name, "insurance_rule_text", "") or "").strip()
+    if custom_insurance and _campaign_blocks_government_insurance(campaign_name):
+        insurance_rule = "\n- " + custom_insurance
+    requirements_text = str(campaign_setting(campaign_name, "requirements_text", "") or "").strip()
+    requirements_keys = ", requirements_met, requirements_failed" if requirements_text else ""
+    requirements_rule = (
+        "\n- CAMPAIGN REQUIREMENTS: " + requirements_text +
+        "\n- requirements_met: false ONLY when the CALLER clearly says something that breaks a requirement above; "
+        "true when the caller clearly meets all of them; \"unclear\" when the call does not show it. "
+        "requirements_failed: one short sentence saying what broke it, else \"\". "
+        "An agent's question is not the caller's answer."
+    ) if requirements_text else ""
+
     raw_campaign = str(_CALL_CTX.get("raw_campaign") or "").strip()
     source_note = (
         f'CALL SOURCE: this call came in on the Ringba campaign "{raw_campaign}" (sheet column D) and belongs to the '
@@ -1672,7 +1690,7 @@ def _analysis_prompt(full_transcript, campaign_name, timeline_data=None):
 
     return f"""You are a pay-per-call QC analyst. Analyze the complete transcript and return ONLY one valid JSON object.
 
-KEYS: long_summary, main_topic, call_type, qualification_status, caller_intent, why_called, service_requested, insurance, location, outcome, spam_robot, spam_confidence, qc_issue, spam_reason, qualification_reason, call_type_reason, detected_service_category, matches_campaign, appointment_set, insurance_bold
+KEYS: long_summary, main_topic, call_type, qualification_status, caller_intent, why_called, service_requested, insurance, location, outcome, spam_robot, spam_confidence, qc_issue, spam_reason, qualification_reason, call_type_reason, detected_service_category, matches_campaign, appointment_set, insurance_bold{requirements_keys}
 
 VALUES:
 - call_type: {call_type_values}
@@ -1689,7 +1707,7 @@ RULES:
 - Use QUALIFIED or NON-QUALIFIED ONLY when the caller wants this campaign's service. Information-only, unclear or off-campaign callers: INFORMATION ONLY, WRONG NUMBER or OTHER. WRONG NUMBER only when the CALLER clearly says they want a different service that this campaign does not offer (say what they wanted) and matches_campaign=false. NOT a wrong number: no voice/silent calls; callers asking about another company, facility or provider for the SAME service as this campaign (for example treatment on a rehab campaign, pest control on a pest campaign); vague or unclear callers; information-only callers. Use INFORMATION ONLY, NON-QUALIFIED or OTHER for those, with matches_campaign true or "unclear". A business or vendor caller (merchant services, card-processing or card-acceptance "verification", sales offers) is WRONG NUMBER: say in the summary who they are and what they wanted.
 - Silent/no-response: do not invent intent. Spam/robot: say what it promoted.
 - long_summary and main_topic: write them exactly as a dedicated summary writer would, following the SUMMARY STYLE below. The other fields and the campaign focus must not change how they are written.
-{spam_rules_text}{insurance_rule}
+{spam_rules_text}{insurance_rule}{requirements_rule}
 
 CAMPAIGN: {campaign_name}
 {source_note}CAMPAIGN FOCUS (for call_type and qualification only): {campaign_guidance}
@@ -2635,7 +2653,14 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
 
     # Insurance read from the caller's own words in the transcript.
     if full_transcript:
-        analysis["transcript_insurance_status"] = detect_transcript_insurance(full_transcript, timeline_data)
+        ignore_terms = [str(t).strip() for t in (campaign_setting(campaign_name, "gov_terms_ignore", []) or []) if str(t).strip()]
+        if ignore_terms:
+            ignore_re = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in ignore_terms) + r")\b", re.IGNORECASE)
+            clean_timeline = [dict(x, line=ignore_re.sub(" ", str(x.get("line", "")))) for x in timeline_data] if timeline_data else timeline_data
+            analysis["transcript_insurance_status"] = detect_transcript_insurance(ignore_re.sub(" ", full_transcript), clean_timeline)
+            analysis["_insurance_rule_text"] = ignore_re.sub(" ", str(analysis.get("insurance") or "")).strip()
+        else:
+            analysis["transcript_insurance_status"] = detect_transcript_insurance(full_transcript, timeline_data)
 
     detected = _match_known_family(analysis.get("detected_service_category"))
     matches = _parse_match_flag(analysis.get("matches_campaign"))
@@ -2715,6 +2740,18 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
         call_type = "QUALIFIED"
         analysis["call_type_reason"] = f"Caller asked for {campaign_name} service on the matching campaign"
 
+    # ---- 1b. Campaign requirements not met (for example ACA: income, Medicare/Medicaid, active insurance) ----
+    if (
+        str(campaign_setting(campaign_name, "requirements_text", "") or "").strip()
+        and _parse_match_flag(analysis.get("requirements_met")) is False
+        and not spam and call_type in {"QUALIFIED", "NON-QUALIFIED"}
+    ):
+        failed = str(analysis.get("requirements_failed") or "").strip() or "a campaign requirement"
+        call_type = "NON-QUALIFIED"
+        status = "NON-QUALIFIED"
+        analysis["call_type_reason"] = f"Does not match the campaign requirements: {failed}"[:160]
+        analysis["qualification_reason"] = analysis["call_type_reason"]
+
     # ---- 2. Keep call_type and qualification_status consistent ----
     if call_type == "QUALIFIED" and status == "NON-QUALIFIED":
         call_type = "NON-QUALIFIED"
@@ -2731,7 +2768,7 @@ def apply_campaign_rules(analysis, campaign_name, full_transcript="", timeline_d
     ):
         call_type = "NON-QUALIFIED"
         status = "NON-QUALIFIED"
-        analysis["call_type_reason"] = "Government/state insurance is not qualified for Rehab"
+        analysis["call_type_reason"] = "Government/state insurance is not qualified for " + ("Rehab" if "rehab" in str(campaign_name).lower() else str(campaign_name))
 
     analysis["call_type"] = call_type
     analysis["qualification_status"] = status
@@ -3417,9 +3454,12 @@ def get_rehab_insurance_status(analysis):
     if transcript_status in {"YELLOW", "GREEN"}:
         return transcript_status
 
-    insurance = " ".join(
-        str(analysis.get(key) or "") for key in INSURANCE_KEYS
-    ).strip()
+    if "_insurance_rule_text" in analysis:
+        insurance = str(analysis.get("_insurance_rule_text") or "").strip()
+    else:
+        insurance = " ".join(
+            str(analysis.get(key) or "") for key in INSURANCE_KEYS
+        ).strip()
     if not insurance:
         return None
 
@@ -3480,6 +3520,8 @@ def build_qc_report(analysis):
         )
     if str(analysis.get("insurance", "")).strip():
         parts.append(f"Insurance: {_clean_report_value(analysis.get('insurance'))}")
+    if _parse_match_flag(analysis.get("requirements_met")) is False:
+        parts.append(f"Requirements Not Met: {_clean_report_value(analysis.get('requirements_failed'))}")
     if str(analysis.get("location", "")).strip():
         parts.append(f"Location: {_clean_report_value(analysis.get('location'))}")
     if str(analysis.get("outcome", "")).strip():
@@ -3936,6 +3978,68 @@ _BUILTIN_CAMPAIGN_DETAILS = {
 }
 
 
+_BUILTIN_CAMPAIGN_DETAILS["ACA Health Insurance"] = {
+    "match_priority": 15,
+    "name_keywords": ["regex:\\baca\\b", "obamacare", "affordable care act", "marketplace"],
+    "focus": (
+        "ACA Health Insurance sells individual and family health plans (ACA / Obamacare marketplace). "
+        "A caller who wants a health insurance plan is on the right campaign. "
+        "Requirements: yearly income over $20,000, no Medicare, no Medicaid, no active insurance, and looking for a health plan. "
+        "Focus on whether the caller is looking for a plan or already has coverage, income, state, household size, "
+        "the plan, premium, deductible and copays the agent discussed, whether the caller agreed to enroll, declined or needs more time, "
+        "whether the application was submitted and confirmed, and how the call ended. "
+        "Never assume enrollment or approval."
+    ),
+    "service_keywords": [
+        "aca", "obamacare", "affordable care act", "marketplace", "healthcare.gov", "health insurance", "health plan",
+        "subsid*", "tax credit", "special enrollment", "open enrollment", "monthly premium", "deductible", "copay*",
+        "bronze plan", "silver plan", "gold plan", "individual plan", "family plan",
+    ],
+    "qual_keywords": [
+        "income", "household", "i make", "i earn", "medicaid", "medicare", "insurance", "coverage", "premium",
+        "deductible", "copay*", "subsid*", "enroll*", "employer", "self employed", "years old", "zip", "dependents",
+        "spouse", "kids", r"regex:\$\s?\d",
+    ],
+    "block_government_insurance": True,
+    "gov_terms_ignore": ["marketplace"],
+    "insurance_rule_text": (
+        "Medicaid, Medicare, CHIP or other government coverage the caller already has = NON-QUALIFIED. "
+        "Any active insurance the caller already has (employer, private or other) also fails the campaign requirements. "
+        "An ACA marketplace plan is what this campaign sells: never treat the word marketplace as government coverage. "
+        "Only count coverage the caller clearly says they have; an agent's question is not the caller's answer."
+    ),
+    "requirements_text": (
+        "The caller must (1) be looking for a health insurance plan, (2) have a yearly income over $20,000 (any amount over $20K; "
+        "convert a clearly stated monthly or weekly income to a yearly amount), and (3) have no Medicare, no Medicaid and no active insurance."
+    ),
+    "score_overrides": {"non_qualified_max": 49, "government_cap": 49},
+    "spam_on": True,
+}
+
+_BUILTIN_CAMPAIGN_DETAILS["Airline"] = {
+    "match_priority": 25,
+    "name_keywords": ["airline", "airlines", "flight", "flights", "airfare", "air ticket"],
+    "focus": (
+        "Airline covers flight bookings, fares and deals. A flight call and an Airline call are the same campaign: "
+        "a caller who asks to book a flight or get a price is on the RIGHT campaign (never a wrong number). "
+        "Focus on the airline, route or cities, travel dates, one way or round trip, number of travelers, the price the agent quoted, "
+        "and whether a booking was made or the caller was transferred. "
+        "A caller who wants to change, cancel, refund or check an existing reservation, flight status, baggage or check-in is NON-QUALIFIED (customer service, not a new booking). "
+        "A caller who says they cannot afford the flight or has no money is NON-QUALIFIED."
+    ),
+    "service_keywords": [
+        "flight*", "airline*", "airfare", "airport*", "boarding pass", "layover", "itinerary", "round trip",
+        "one way flight", "plane ticket", "airplane", "frequent flyer", "seat selection", "delta air*",
+        "american airlines", "southwest air*", "jetblue", "spirit airlines", "frontier airlines", "united airlines",
+        "alaska airlines",
+    ],
+    "qual_keywords": [
+        "round trip", "one way", "passenger*", "traveler*", "depart*", "return*", "non stop", "nonstop", "fare*",
+        "price", "economy", "first class", "business class", "how much", "layover",
+    ],
+    "spam_on": True,
+}
+
 def _blank_campaign():
     return {
         "match_priority": 100,
@@ -3975,7 +4079,10 @@ def _default_qc_config():
         camp["qc_note_rules"] = rules
         if not camp["name_keywords"]:
             camp["name_keywords"] = [name.lower()]
+        spam_on = camp.pop("spam_on", False)
         camp["spam"] = _migrate_campaign_spam(name, {})
+        if spam_on:
+            camp["spam"]["enabled"] = True
         campaigns[name] = camp
     return {
         "meta": {"version": 2, "updated_at": "", "updated_by": ""},
@@ -4008,6 +4115,13 @@ def _migrate_saved_config(saved):
             if "rehab" in str(camp_name).lower() and isinstance(camp, dict):
                 camp["name_keywords"] = [k for k in (camp.get("name_keywords") or []) if str(k).strip().lower() != "treatment"]
         meta["rehab_treatment_kw_removed"] = True
+    if not meta.get("aca_airline_added"):
+        built_in = _default_qc_config()["campaigns"]
+        have = {str(k).strip().lower() for k in saved["campaigns"]}
+        for new_name in ("ACA Health Insurance", "Airline"):
+            if new_name.lower() not in have and new_name in built_in:
+                saved["campaigns"][new_name] = built_in[new_name]
+        meta["aca_airline_added"] = True
     for old, new in _CAMPAIGN_RENAMES.items():
         if old not in saved["campaigns"] or new in saved["campaigns"]:
             continue
@@ -4521,6 +4635,12 @@ def _cr_campaign_editor(cfg, name, ver):
             help="How the Main topic (sheet column H) must be written for this campaign, "
                  "for example: Name the service and the caller's need in 6-12 words.")
 
+        req_in = st.text_area(
+            "Campaign requirements (optional - the AI checks them; a caller who clearly breaks one is NON-QUALIFIED)",
+            value=camp.get("requirements_text", ""), height=110, key=f"cr_{ver}_{kp}_reqs",
+            help="Example: The caller must have a yearly income over $20,000 and no Medicare, no Medicaid and no active insurance. "
+                 "Leave empty for no requirement check. Use the Score settings below (Non-qualified: highest score) to keep these calls under 50.")
+
         st.markdown("#### Score settings for this campaign")
         st.caption("Pre-filled with the current values. Only numbers you change are saved as this campaign's own; "
                    "the rest keep following the global Scoring tab.")
@@ -4554,6 +4674,7 @@ def _cr_campaign_editor(cfg, name, ver):
         camp["mismatch_rule_enabled"] = bool(mismatch_on)
         camp["summary_style"] = style_override.strip()
         camp["main_topic_rules"] = main_topic_in.strip()
+        camp["requirements_text"] = req_in.strip()
         camp["score_overrides"] = {
             k: int(v) for k, v in values.items() if int(v) != int(global_weights.get(k, DEFAULT_WEIGHTS[k]))
         }
